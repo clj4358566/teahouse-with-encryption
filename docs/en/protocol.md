@@ -68,10 +68,10 @@ Known capability tokens:
 | `tw1` | Transfer `wait` frames and recoverable receiver cancellation |
 | `ta1` | Receiver delivery/failure results via reliable `file-ctl` (`CAPS.transferAck`, issue #48) |
 | `shr1` | Shared file-cabinet control and transfer purposes |
-| `upd1` | This installed instance can provide a matching local update package |
+| `upd2` | This installed instance can provide a publisher-signed update package |
 | `enc1` | Optional per-peer encryption of user content and TCP byte streams |
 
-Unknown tokens are ignored. `shr1` describes protocol support and does not grant access; the sharing peer evaluates its local permissions for every operation. `enc1` is additive on top of decision #5: discovery, heartbeat, profile, ACK and gossip stay plaintext so mixed-version LANs can still find each other. When both peers advertise `enc1` and a usable `encPub` is known, `msg`, `file-ctl`, `group`, `avatar`, `share` and `screen` envelopes replace plaintext `payload` with `enc: { v:1, eph, n, ct }` (ephemeral-static X25519, HKDF-SHA256, AES-256-GCM; AAD binds id/from/type/ts and the recipient nodeId). Decrypt failures are dropped as `bad-enc`. A message that fits UDP in plaintext but not after encryption uses the existing TCP control fallback. TCP file bytes and screen JPEGs get a 1-RTT `enc-hello`/`enc-ok` handshake and a length-prefixed AES-256-GCM record layer when both sides support `enc1`; legacy peers keep plaintext TCP. Each node persists a long-term X25519 key pair in userData (`enc-identity.json`, mode 0600) bound to `nodeId`. Peer public keys are stored TOFU in `peers.enc_pub`; a change updates the stored key and shows a visible local warning, then communication continues. Local chat history remains plaintext. Envelope version stays `v:1`.
+Unknown tokens are ignored. `shr1` describes protocol support and does not grant access; the sharing peer evaluates its local permissions for every operation. `enc1` is additive on top of decision #5: discovery, heartbeat, profile, ACK and gossip stay plaintext so mixed-version LANs can still find each other. When both peers advertise `enc1` and a usable `encPub` is known, `msg`, `file-ctl`, `group`, `avatar`, `share` and `screen` envelopes replace plaintext `payload` with `enc: { v:1, eph, n, ct }` (ephemeral-static X25519, HKDF-SHA256, AES-256-GCM; AAD binds id/from/type/ts and the recipient nodeId). Decrypt failures are dropped as `bad-enc`. A message that fits UDP in plaintext but not after encryption uses the existing TCP control fallback. TCP file bytes and screen JPEGs get a 1-RTT `enc-hello`/`enc-ok` handshake and a length-prefixed AES-256-GCM record layer when both sides support `enc1`; legacy peers keep plaintext TCP. Each node persists a long-term X25519 key pair in userData (`enc-identity.json`, mode 0600) bound to `nodeId`. Peer public keys are stored TOFU in `peers.enc_pub`. A change updates the discovery record and shows a local warning. A contact with a verified fingerprint requires re-verification before new content exchanges. Local chat history remains plaintext. Envelope version stays `v:1`.
 
 ## 4. Envelope and compatibility
 
@@ -262,13 +262,21 @@ Receiver cancellation retains `.part` and authorization when both peers support 
 
 Private-chat `direct` asks the receiver to auto-accept an existing ordinary file offer if local policy allows. Group transfers and unsupported peers ignore it. The default destination derives a sanitized local contact name; the remote peer never controls that directory component.
 
+Manually configured IPv4 peers use UDP discovery first. After roughly ten seconds without an answer, the client falls back to a single `discover` / `discover-ok` exchange on the known TCP port (default 17879). Each side records the socket peer IP and advertised UDP port. The response must echo the request nonce. The exchange only carries discovery profiles and leaves encryption requirements for user content in force. TCP discovery requires support on both clients. Subnet scans still use UDP.
+
 ### 8.1 Peer-to-peer update packages
 
-An update request is reliable and includes platform plus optional architecture. Before requesting, the receiver registers a one-time grant bound to source Node ID, target version, platform, and architecture for 120 seconds.
+The receiver selects an online peer on the same platform with a newer version and the `upd2` capability. After confirmation, it binds a one-time, 120-second grant to the source node, target version, platform, and architecture, then sends a reliable `update{op:"req", platform, arch}` request.
 
-An incoming `purpose:"update"` offer must contain exactly one root file with a positive size at most 512 MiB and an exact platform/architecture package name. A valid offer consumes the grant, downloads into a temporary managed directory, verifies SHA-256, and checks package version. Cross-platform, unsolicited, oversized, portable/AppImage, or mismatched offers are declined by the current installed-package flow.
+A source verifies its signed Windows NSIS installer or Linux deb before making a single-packet `purpose:"update"` offer. The offer contains one installer up to 512 MiB and an `updateManifest` with version, platform, architecture, filename, size, lowercase hex SHA-256, and a standard Base64 Ed25519 signature. The signed input is the UTF-8 encoding of the following compact JSON array. The version uses the same protocol value as the source profile.
 
-All traffic stays on the LAN. Applying and restarting through platform installers remains an incomplete product path.
+```text
+["teahouse-lan-update-v1",version,platform,arch,fileName,size,sha256]
+```
+
+The receiver checks the publisher signature against its build-time public key and compares the manifest with the request and offered file. After downloading to a temporary directory, it independently hashes the file and moves the installer and manifest into `data/updates/verified/` only after a match. It then acknowledges delivery. Failed checks block the update and temporary files are removed. The user installs the verified package manually.
+
+LAN updates are disabled when the build has no pinned key. Legacy peers that advertise only `upd1` are ineligible. See [Contributing](../../CONTRIBUTING.en.md#publishing-lan-updates) for release signing and key configuration.
 
 ### 8.2 Shared file cabinet
 
@@ -435,4 +443,14 @@ Official repository, download, issue and source links remain skyjt/teahouse; for
 
 ### Optional per-peer encryption (enc1, 2026-11-12)
 
-Adds optional `Profile.encPub` and capability `enc1` without bumping envelope `v`. Mixed-version networks remain discoverable because discovery stays plaintext. Both new peers encrypt user-content envelopes and, on TCP, the subsequent frame/file/JPEG byte stream. SQLite schema moves to v17 (`peers.enc_pub`). Application version is **0.65-encryption** (`package.json` uses the valid semver `0.65.0-encryption`; profile `ver` and install-package file names use `0.65-encryption`).
+Adds optional `Profile.encPub` and capability `enc1` without bumping envelope `v`. Mixed-version networks remain discoverable because discovery stays plaintext. Both new peers encrypt user-content envelopes and, on TCP, the subsequent frame/file/JPEG byte stream. SQLite schema moves to v17 (`peers.enc_pub`). The original release advertised the short version **0.65-encryption**. Current builds use the full package version in installer filenames and signed manifests. Discovery carries versions longer than 16 characters in the optional `releaseVer` field and sends a legacy-compatible `ver` value.
+
+Settings → Network can require encryption after restart. That local policy rejects plaintext user content and TCP application frames without an encrypted record layer. Discovery and UDP acknowledgments continue to use the existing protocol. Contacts whose fingerprints have been verified must be verified again after a key change before starting new content exchanges.
+
+Packaged macOS and Windows clients use the operating system key store to protect the X25519 private key. Migration preserves the public key. If the key store is unavailable, the client preserves the identity file and blocks user content. Linux and development builds retain file-permission protection.
+
+When both peers advertise `at1`, messaging uses authenticated `enc1` TCP and the message sender must match the handshake identity. Direct and group text use `msg-store` and receive `msg-stored` on the same connection after persistence. Matching duplicates are acknowledged again. Group text requires known membership before persistence. Legacy acknowledgments are shown as received. Non-text messages retain the existing control-frame semantics.
+
+Require peer authentication is a separate local policy that takes effect after restart and also requires encryption. User content exchanges require an `at1` peer with a usable key. Existing queued items for legacy peers are held. Chat headers show messaging protection. File and screen features retain their existing data and control transports, and discovery and heartbeats remain compatible with older peers.
+
+Authenticated `err` responses distinguish `group-state-pending` (waiting for group metadata), `storage-failed` (persistence failed), `not-member` (no group membership), and `rejected` (invalid or conflicting message). The first two retain the individual entry for retry with backoff. The latter two remove it and report failure. These responses do not mark a peer offline or block later entries for that peer. The older `at1` response `not-stored` is treated as a transient storage failure. An unreachable connection pauses the peer's queue until rediscovery.

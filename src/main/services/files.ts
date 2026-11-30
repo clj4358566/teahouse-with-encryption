@@ -2,7 +2,7 @@ import type { DiagnosticReporter } from './diagnostics'
 import { systemMessage } from '../../i18n/messages'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { readdirSync, statSync } from 'node:fs'
+import { readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import {
@@ -20,10 +20,12 @@ import {
   TABLE_TEXT_LIMIT_BYTES,
   UPDATE_PACKAGE_MAX_BYTES,
   type Envelope,
+  type StoredTextResult,
   type FileCtlOffer,
   type FileCtlPayload,
   type FileCtlResult,
   type TransferFailureReason,
+  type UpdateManifest,
   type FileMeta,
   type GroupPayload
 } from '../../shared/protocol'
@@ -45,6 +47,7 @@ import { convRowToView, type ConvRepo } from '../store/conv-repo'
 import { MsgRepo, msgRowToView, type MsgRow } from '../store/msg-repo'
 import type { TransferRepo, TransferRow } from '../store/transfer-repo'
 import type { GroupRepo } from '../store/group-repo'
+import { publishUpdatePackage, stageUpdatePackage, STAGED_UPDATE_FILE, updatePackageHashMatches, type LocalUpdatePackage } from './updater'
 
 // 文件传输编排（protocol §8 / 需求 F-FILE-1~3）：
 // 控制面走 messenger 可靠投递（对方离线直接失败，不入队——决议 #4）；
@@ -97,6 +100,7 @@ interface IncomingState {
   expiresAt: number
   /** 发送端并发预算满、本传输在对端 FIFO 排队中（决议 #211，wait 帧驱动） */
   queued: boolean
+  updateManifest?: UpdateManifest
   cancelRef: { canceled: boolean; socket: import('node:net').Socket | null }
 }
 
@@ -125,6 +129,7 @@ interface PreparedOutgoing {
   hasDir: boolean
   rootName: string
   purpose?: FileCtlOffer['purpose']
+  updateManifest?: UpdateManifest
   savedPath?: string
 }
 
@@ -134,6 +139,7 @@ interface GroupOfferContext {
 }
 
 export interface FilesDeps {
+  receiveDiscovery?: import('../net/transfer').OutgoingLookup['receiveDiscovery']
   diagnostic?: DiagnosticReporter
   openScreen?: import('../net/transfer').OutgoingLookup['openScreen']
   selfId: string
@@ -149,10 +155,10 @@ export interface FilesDeps {
   getImagesDir: () => string
   /** 落盘后、发 delivered 前检查图片格式/像素；装配层注入，原图解码另行反馈。 */
   validateReceivedImage?: (path: string) => Promise<boolean>
-  /** 更新包临时目录（决议 #166）：不进聊天接收目录 */
+  /** 内网更新目录，不进聊天接收目录。 */
   getUpdateDir?: () => string
-  /** 用户确认更新请求后，对来源、包名与大小做一次性授权消费。 */
-  authorizeUpdateOffer?: (peerId: string, name: string, totalSize: number) => boolean
+  /** 核对发布签名及用户确认的一次性请求。 */
+  authorizeUpdateOffer?: (peerId: string, name: string, totalSize: number, manifest: UpdateManifest) => boolean
   /**
    * 本机刚向该节点发过 share{op:"get"} 才允许接收其 share-get 传输（决议 #275）。
    * 命中返回落盘目录并消费授权，未授权返回 null。
@@ -165,6 +171,10 @@ export interface FilesDeps {
   authorizeShareUpload?: (peerId: string, totalSize: number) => string | null
   /** 是否允许私聊直接发送自动接收；默认允许。 */
   allowDirectFileSend?: () => boolean
+  requireEncryption?: () => boolean
+  peerKeyAllowed?: (peerId: string) => boolean
+  requiresEncryptedPeer?: (peerId: string) => boolean
+  receiveStoredText?: (env: Envelope) => StoredTextResult
   /** 展示名：用于默认接收子目录（备注优先可由 main 注入）。 */
   peerDisplayName?: (peerId: string) => string
   bindAddress?: string
@@ -186,16 +196,22 @@ export class FilesService extends EventEmitter {
     this.server = new TransferServer(
       deps.tcpPort,
       {
-        resolve: (transferId, fileId) => {
+        resolve: (transferId, fileId, authenticatedPeer) => {
           const out = this.outgoing.get(transferId)
           if (!out || !out.accepted) return null
+          if (authenticatedPeer && authenticatedPeer !== out.peerId) return null
+          if (!authenticatedPeer && deps.requiresEncryptedPeer?.(out.peerId)) return null
           if (!this.canServeOutgoing(transferId, out)) return null
           return out.files.get(fileId) ?? null
         },
-        receiveMessage: (env, ip) => this.deps.messenger.acceptTcpEnvelope(env, ip),
+        receiveMessage: (env, ip, peer) => this.deps.messenger.acceptTcpEnvelope(env, ip, peer),
+        receiveDiscovery: deps.receiveDiscovery,
+        receiveStoredText: (env, peer) => this.deps.messenger.acceptStoredText(env, peer, deps.receiveStoredText),
         openScreen: deps.openScreen,
         supportsWait: (peerId) => this.peerSupportsTransferWait(peerId),
-        e2e: this.tcpE2eContext()
+        e2e: this.tcpE2eContext(),
+        requireEncryption: deps.requireEncryption,
+        requiresEncryptedPeer: deps.requiresEncryptedPeer
       },
       deps.bindAddress
     )
@@ -276,7 +292,7 @@ export class FilesService extends EventEmitter {
   ): Promise<MessageView | null> {
     if (!this.canSend()) return null
     const peer = this.deps.registry.get(peerId)
-    if (!peer || !peer.online || paths.length === 0) return null
+    if (!peer || !peer.online || paths.length === 0 || !this.canEncryptFor(peerId)) return null
     const prepared = this.prepareOutgoing(paths, want)
     if (!prepared) return null
     const transferId = randomUUID()
@@ -383,7 +399,7 @@ export class FilesService extends EventEmitter {
       const peer = this.deps.registry.get(member)
       return !!peer && peer.online
     })
-    if (recipients.length === 0) return null
+    if (recipients.length === 0 || recipients.some((peerId) => !this.canEncryptFor(peerId))) return null
     const prepared = this.prepareOutgoing(paths, want, GROUP_IMG_AUTO_ACCEPT)
     if (!prepared) return null
 
@@ -508,6 +524,7 @@ export class FilesService extends EventEmitter {
     msgIdPrefix: 'update' | 'share',
     blob: Omit<FilesBlob, 'name'>
   ): Promise<boolean> {
+    if (!this.canEncryptFor(peerId)) return false
     const transferId = randomUUID()
     const msgId = `${msgIdPrefix}:${transferId}`
     this.deps.transferRepo.insert({
@@ -542,12 +559,12 @@ export class FilesService extends EventEmitter {
   }
 
   /** 自更新包：隐藏传输，不写聊天消息，不进入普通传输列表（决议 #170）。 */
-  async offerUpdatePackage(peerId: string, path: string): Promise<boolean> {
+  async offerUpdatePackage(peerId: string, { path, manifest }: LocalUpdatePackage): Promise<boolean> {
     if (!this.canSend()) return false
     const peer = this.deps.registry.get(peerId)
     if (!peer || !peer.online) return false
-    const prepared = this.prepareUpdatePackage(path)
-    if (!prepared) return false
+    const prepared = this.prepareUpdatePackage(path, manifest)
+    if (!prepared || !await updatePackageHashMatches(path, manifest).catch(() => false)) return false
     return this.offerHidden(peerId, prepared, 'update', { savedPath: path, purpose: 'update' })
   }
 
@@ -656,10 +673,10 @@ export class FilesService extends EventEmitter {
     }
   }
 
-  private prepareUpdatePackage(path: string): PreparedOutgoing | null {
+  private prepareUpdatePackage(path: string, manifest: UpdateManifest): PreparedOutgoing | null {
     try {
       const st = statSync(path)
-      if (!st.isFile() || st.size <= 0) return null
+      if (!st.isFile() || st.size !== manifest.size || basename(path) !== manifest.fileName) return null
       const fileId = randomUUID()
       return {
         metas: [{ fileId, path: basename(path), size: st.size }],
@@ -669,6 +686,7 @@ export class FilesService extends EventEmitter {
         hasDir: false,
         rootName: basename(path),
         purpose: 'update',
+        updateManifest: manifest,
         savedPath: path
       }
     } catch (err) {
@@ -704,6 +722,7 @@ export class FilesService extends EventEmitter {
         ...(msgId ? { msgId } : {}),
         ...(expiresAt > 0 ? { expiresAt } : {}),
         ...(prepared.purpose ? { purpose: prepared.purpose } : {}),
+        ...(prepared.updateManifest ? { updateManifest: prepared.updateManifest } : {}),
         ...(tableText && this.peerSupportsTableText(peerId) ? tableText : {}),
         ...(group ? { groupId: group.groupId, groupRev: group.groupRev } : {})
       }
@@ -738,6 +757,7 @@ export class FilesService extends EventEmitter {
       this.receiveFailed(transferId, 'connection-error')
       return false
     }
+    if (!this.canEncryptFor(inc.peerId)) return false
 
     let rememberedBase = ''
     try {
@@ -748,7 +768,22 @@ export class FilesService extends EventEmitter {
     } catch {
       rememberedBase = ''
     }
-    const base = saveDirOverride || rememberedBase || this.defaultReceiveDir(inc.peerId)
+    let stagingDir: string | undefined
+    if (inc.updateManifest) {
+      try {
+        stagingDir = stageUpdatePackage(this.updateDir())
+      } catch {
+        this.receiveFailed(transferId, 'write-error')
+        return false
+      }
+    }
+    const cleanupUpdate = (): void => {
+      if (!stagingDir) return
+      try { rmSync(stagingDir, { force: true, recursive: true }) } catch (err) {
+        console.warn('[files] 清理更新临时目录失败：', err)
+      }
+    }
+    const base = stagingDir || saveDirOverride || rememberedBase || this.defaultReceiveDir(inc.peerId)
     // 根级重名避让：同名首段统一改名，保持目录结构（F-FILE-3）
     const rootMap = new Map<string, string>()
     for (const plan of inc.plans) {
@@ -771,7 +806,7 @@ export class FilesService extends EventEmitter {
     inc.queued = false
     inc.cancelRef = { canceled: false, socket: null }
     const cancelRef = inc.cancelRef
-    this.updateBlob(transferId, { savedPath, failureReason: undefined })
+    this.updateBlob(transferId, { savedPath: stagingDir ? undefined : savedPath, failureReason: undefined })
     this.scheduleExpiry()
     this.emitTransfer(transferId, true)
 
@@ -782,12 +817,22 @@ export class FilesService extends EventEmitter {
         transferId
       } satisfies FileCtlPayload)
     ).catch(() => false)
-    if (cancelRef.canceled) return false
+    if (cancelRef.canceled) {
+      cleanupUpdate()
+      return false
+    }
     if (!ok) {
+      cleanupUpdate()
       this.receiveFailed(transferId, 'connection-error')
       return false
     }
 
+    const e2e = this.tcpE2eForPeer(inc.peerId)
+    if ((this.deps.requireEncryption?.() || this.deps.requiresEncryptedPeer?.(inc.peerId)) && !e2e) {
+      cleanupUpdate()
+      this.receiveFailed(transferId, 'connection-error')
+      return false
+    }
     void pullTransfer({
       onPhase: (stage, localAddress, localPort) => this.deps.diagnostic?.('transfer.phase', {
         transferId, peerId: inc.peerId, direction: 'in', host: peer.ip, port: peer.profile.tcpPort, stage, localAddress, localPort
@@ -795,7 +840,7 @@ export class FilesService extends EventEmitter {
       host: peer.ip,
       port: peer.profile.tcpPort,
       selfId: this.deps.selfId,
-      e2e: this.tcpE2eForPeer(inc.peerId),
+      e2e,
       transferId,
       files: plans,
       saveDir: base,
@@ -813,6 +858,18 @@ export class FilesService extends EventEmitter {
       }
     })
       .then(async () => {
+        if (stagingDir && inc.updateManifest) {
+          const matches = await updatePackageHashMatches(savedPath, inc.updateManifest)
+          if (cancelRef.canceled) return
+          if (!matches) throw new Error('hash-mismatch')
+          let published: string
+          try {
+            published = publishUpdatePackage(stagingDir, inc.updateManifest)
+          } catch {
+            throw new Error('write-error')
+          }
+          this.updateBlob(transferId, { savedPath: published })
+        }
         const msg = this.deps.msgRepo.get(inc.msgId)
         if ((msg?.kind === 'image' || msg?.kind === 'sticker') && this.deps.validateReceivedImage) {
           let valid = false
@@ -835,6 +892,7 @@ export class FilesService extends EventEmitter {
         this.receiveFailed(transferId, receiveFailureReason(err.message))
         console.warn('[files] 拉取失败：', err.message)
       })
+      .finally(cleanupUpdate)
     return true
   }
 
@@ -1286,7 +1344,8 @@ export class FilesService extends EventEmitter {
     plans: IncomingFilePlan[],
     total: number,
     purpose: 'update' | 'share-get' | 'share-put',
-    saveDir: string
+    saveDir: string,
+    updateManifest?: UpdateManifest
   ): void {
     const msgId = `${purpose === 'update' ? 'update' : 'share'}:${transferId}`
     this.deps.transferRepo.insert({
@@ -1303,10 +1362,11 @@ export class FilesService extends EventEmitter {
     this.incoming.set(transferId, {
       peerId,
       msgId,
-      plans,
+      plans: updateManifest ? plans.map((plan) => ({ ...plan, relPath: STAGED_UPDATE_FILE })) : plans,
       bytesDone: 0,
       expiresAt: 0,
       queued: false,
+      updateManifest,
       cancelRef: { canceled: false, socket: null }
     })
     void this.accept(transferId, saveDir)
@@ -1320,8 +1380,10 @@ export class FilesService extends EventEmitter {
     trustedTotalSize: number
   ): void {
     const plan = plans[0]
+    const manifest = offer.updateManifest
     if (
       asm.groupId ||
+      offer.seq !== 1 || offer.total !== 1 || !manifest ||
       asm.fileCount !== 1 ||
       plans.length !== 1 ||
       !plan ||
@@ -1330,7 +1392,7 @@ export class FilesService extends EventEmitter {
       plan.relPath !== asm.rootName ||
       trustedTotalSize <= 0 ||
       trustedTotalSize > UPDATE_PACKAGE_MAX_BYTES ||
-      this.deps.authorizeUpdateOffer?.(peerId, asm.rootName, trustedTotalSize) !== true
+      this.deps.authorizeUpdateOffer?.(peerId, asm.rootName, trustedTotalSize, manifest) !== true
     ) {
       void this.declineUnknown(peerId, offer.transferId)
       return
@@ -1342,7 +1404,8 @@ export class FilesService extends EventEmitter {
       plans,
       trustedTotalSize,
       'update',
-      this.updateDir()
+      this.updateDir(),
+      manifest
     )
   }
 
@@ -1771,7 +1834,9 @@ export class FilesService extends EventEmitter {
     if (!keepFailedOutgoing) this.outgoing.delete(transferId)
     // failed 保留 incoming 供「继续」，canceled 保留供「重新下载」（决议 #211）；
     // 远端主动取消 / 撤回等终态由调用方显式 delete。
-    if (status !== 'failed' && status !== 'canceled') this.incoming.delete(transferId)
+    if (this.incoming.get(transferId)?.updateManifest || (status !== 'failed' && status !== 'canceled')) {
+      this.incoming.delete(transferId)
+    }
     if (
       current.direction === 'out' &&
       ![...this.outgoing.values()].some((item) => item.msgId === current.msg_id)
@@ -1855,17 +1920,22 @@ export class FilesService extends EventEmitter {
       identity: this.deps.e2e,
       lookupPeer: (nodeId) => {
         const rec = this.deps.registry.get(nodeId)
-        if (!rec) return undefined
+        if (!rec || this.deps.peerKeyAllowed?.(nodeId) === false) return undefined
         return { encPub: rec.profile.encPub, caps: rec.profile.caps }
       }
     }
   }
 
   private tcpE2eForPeer(peerId: string): { identity: EncIdentity; peerId: string; peerPub: Buffer } | undefined {
-    if (!this.deps.e2e) return undefined
+    if (!this.deps.e2e || this.deps.peerKeyAllowed?.(peerId) === false) return undefined
     const pub = peerEncPub(this.deps.registry.get(peerId)?.profile)
     if (!pub) return undefined
     return { identity: this.deps.e2e, peerId, peerPub: pub }
+  }
+
+  private canEncryptFor(peerId: string): boolean {
+    if (this.deps.peerKeyAllowed?.(peerId) === false) return false
+    return !this.deps.requireEncryption?.() || Boolean(this.tcpE2eForPeer(peerId))
   }
 
   private defaultReceiveDir(peerId: string): string {

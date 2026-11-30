@@ -13,6 +13,7 @@ const SETTINGS_HEIGHT = 480
 
 let win: BrowserWindow | null = null
 let readyToShow = false
+let openNetworkWhenReady = false
 let currentFontScale: SettingsView['fontScale'] = 100
 
 /**
@@ -71,10 +72,15 @@ export function syncSettingsWindowZoom(fontScale: SettingsView['fontScale']): vo
 export function openSettingsWindow(
   parent: BrowserWindow | null,
   fontScale: SettingsView['fontScale'],
-  theme: SettingsView['theme']
+  theme: SettingsView['theme'],
+  openNetwork = false
 ): void {
   const activeParent = parent && !parent.isDestroyed() ? parent : null
   if (win && !win.isDestroyed()) {
+    if (openNetwork) {
+      if (readyToShow) win.webContents.send(IpcEvents.settingsOpenNetwork)
+      else openNetworkWhenReady = true
+    }
     syncSettingsWindowZoom(fontScale)
     notifySettingsWindowState(activeParent, true)
     if (readyToShow) {
@@ -84,6 +90,7 @@ export function openSettingsWindow(
     return
   }
   readyToShow = false
+  openNetworkWhenReady = openNetwork
   win = new BrowserWindow({
     width: SETTINGS_WIDTH,
     height: SETTINGS_HEIGHT,
@@ -126,6 +133,10 @@ export function openSettingsWindow(
       win !== settingsWindow || settingsWindow.isDestroyed()
     ) return
     readyToShow = true
+    if (openNetworkWhenReady) {
+      settingsWindow.webContents.send(IpcEvents.settingsOpenNetwork)
+      openNetworkWhenReady = false
+    }
     settingsWindow.show()
   }
   win.once('ready-to-show', () => {

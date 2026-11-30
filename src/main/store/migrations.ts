@@ -210,6 +210,11 @@ export const MIGRATIONS: ReadonlyArray<string> = [
   // v17：按对端加密的 TOFU 公钥（enc1）
   `
   ALTER TABLE peers ADD COLUMN enc_pub TEXT NOT NULL DEFAULT '';
+  `,
+
+  // v18：本机群文本逐成员送达记录。
+  `
+  ALTER TABLE messages ADD COLUMN group_delivery TEXT;
   `
 ]
 

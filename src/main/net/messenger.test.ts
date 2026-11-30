@@ -318,6 +318,35 @@ describe('messenger 回环集成', () => {
     expect(a.queue.items).toHaveLength(0)
   })
 
+  it('文件柜请求经 TCP 兜底后，短应答可以沿 TCP 直达而无须再等 UDP', async () => {
+    const a = await makeStack('alice')
+    const b = await makeStack('bob')
+    await startTcpReceiver(a)
+    await startTcpReceiver(b)
+    const silent = await silentUdp()
+    a.registry.touch(b.profile.nodeId, '127.0.0.1', silent.port, b.profile)
+    b.registry.touch(a.profile.nodeId, '127.0.0.1', silent.port, a.profile)
+    const udpReply = vi.spyOn(b.udp, 'sendBuffer')
+    let respond: Promise<boolean> | undefined
+    b.messenger.on('incoming', (env: Envelope, source?: { transport?: string }) => {
+      const request = env.payload as SharePayload
+      if (env.type !== MSG_TYPES.share || request.op !== 'list') return
+      const reply = makeEnvelope<SharePayload>(MSG_TYPES.share, b.profile.nodeId, {
+        op: 'list-ok', reqId: request.reqId, path: '', perm: 'read', snapshotId: 'snap-1',
+        offset: 0, total: 0, truncated: false, entries: []
+      })
+      respond = b.messenger.sendReliable(a.profile.nodeId, reply, undefined, { tcpFirst: source?.transport === 'tcp' })
+    })
+    const request = makeEnvelope<SharePayload>(MSG_TYPES.share, a.profile.nodeId, {
+      op: 'list', reqId: 'req-1', path: '', offset: 0
+    })
+    expect(await a.messenger.sendReliable(b.profile.nodeId, request)).toBe(true)
+    expect(respond).toBeDefined()
+    expect(await respond).toBe(true)
+    expect(a.incoming[0]?.payload).toMatchObject({ op: 'list-ok', reqId: 'req-1' })
+    expect(udpReply).not.toHaveBeenCalled()
+  })
+
   it('共享文件柜列表超过 UDP 上限时经 TCP 控制帧直达（§8.2）', async () => {
     const a = await makeStack('alice')
     const b = await makeStack('bob', [{ host: '127.0.0.1', port: a.port }])

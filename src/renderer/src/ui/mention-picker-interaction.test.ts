@@ -12,7 +12,7 @@ const source = readFileSync(new URL('../components/ChatPane.vue', import.meta.ur
   .split('<script setup lang="ts">')[1].split('</script>')[0]
 const ast = ts.createSourceFile('ChatPane.ts', source, ts.ScriptTarget.Latest, true)
 const functions = new Set([
-  'inputSelectionRange', 'focusInput', 'setInputSelection', 'mentionLabel', 'send',
+  'inputSelectionRange', 'focusInput', 'setInputSelection', 'mentionLabel', 'send', 'loadGroupSendFeedback',
   'openMentionFromInsertion', 'closeMentionPicker', 'syncMentionQuery',
   'scrollMentionActiveIntoView', 'moveMentionActive', 'confirmMention',
   'onKeydown', 'onInputCompositionStart', 'onInputCompositionEnd', 'insertMention'
@@ -41,10 +41,12 @@ function harness() {
     const clearTablePasteHint = () => {}, insertNewline = () => { draft.value += '\\n' };
     const attachments = usePendingAttachments(), sendDisabled = computed(() => attachments.busy.value || !draft.value.trim());
     const submitAttachment = async () => true;
-    const sent = [], chatStore = { activeConvId: 'test', send: async (...args) => { sent.push(args); return true } };
+    const groupSendFeedback = ref([]), encryptionBlocks = ref([]);
+    const window = { pantry: { getGroupEncryptionBlocks: async () => encryptionBlocks.value } };
+    const sent = [], chatStore = { activeConvId: 'test', activeConv: { id: 'test', type: 'group', peerId: 'group' }, send: async (...args) => { sent.push(args); return true } };
     ${actual}
     return { draft, inputEl, showMentionPicker, mentionCandidates, mentionIds, mentionActiveIndex,
-      settings, sent, chatStore, attachments, onKeydown, insertMention, syncMentionQuery, send,
+      settings, sent, chatStore, attachments, onKeydown, insertMention, syncMentionQuery, send, groupSendFeedback, encryptionBlocks,
       onInputCompositionStart, onInputCompositionEnd, setInputSelection };
   `, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText
   const h = new Function('deps', compiled)({ ref, computed, watch, nextTick, isImeCompositionKey, usePendingAttachments, ...picker })
@@ -194,10 +196,12 @@ describe('混合发送的文字草稿保护', () => {
     await h.edit('本次正文')
     let finish!: (value: boolean) => void
     h.chatStore.send = () => new Promise<boolean>(resolve => { finish = resolve })
+    h.encryptionBlocks.value = [{ name: 'Alice', reason: 'key-changed' }]
     const sending = h.send()
     await h.edit('补充')
     finish(false); await sending
     expect(h.draft.value).toBe('本次正文\n补充')
+    expect(h.groupSendFeedback.value).toEqual([{ name: 'Alice', reason: 'key-changed' }])
   })
   it('切换会话后失败不恢复旧会话文字', async () => {
     const h = harness()

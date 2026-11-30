@@ -1,5 +1,5 @@
 import { LIMITS, isScreenSessionId, isScreenToken, isScreenSize, SCREEN_MAX_FRAME_BYTES, isEncPub, type TcpFrame } from '../../shared/protocol'
-import { decodeTcpEnvelopeObject } from './codec'
+import { decodeTcpEnvelopeObject, validateProfile } from './codec'
 import type { EncDecryptor } from './e2e'
 
 // TCP 帧编解码（protocol §8）：4 字节大端长度前缀 + UTF-8 JSON 控制帧；
@@ -38,6 +38,12 @@ export function decodeTcpFrameObject(raw: unknown, decryptor?: EncDecryptor): Tc
   if (!isRecord(raw) || typeof raw.type !== 'string') return null
 
   switch (raw.type) {
+    case 'discover':
+    case 'discover-ok':
+      if (!hasOnlyKeys(raw, ['type', 'nonce', 'profile', 'udpPort']) ||
+        !isHandshakeNonce(raw.nonce) || !validateProfile(raw.profile) ||
+        !isNonNegativeSafeInteger(raw.udpPort) || Number(raw.udpPort) < 1 || Number(raw.udpPort) > 65535) return null
+      return raw as unknown as TcpFrame
     case 'screen-open':
       if (!hasOnlyKeys(raw, ['type', 'from', 'sessionId', 'token'])) return null
       if (!isBoundedString(raw.from, LIMITS.from) || !isScreenSessionId(raw.sessionId) || !isScreenToken(raw.token)) return null
@@ -90,13 +96,15 @@ export function decodeTcpFrameObject(raw: unknown, decryptor?: EncDecryptor): Tc
       if (!hasOnlyKeys(raw, ['type', 'v', 'eph', 'n'])) return null
       if (raw.v !== 1 || !isEncPub(raw.eph) || !isHandshakeNonce(raw.n)) return null
       return raw as unknown as TcpFrame
-    case 'msg': {
+    case 'msg':
+    case 'msg-store': {
       if (!hasOnlyKeys(raw, ['type', 'envelope'])) return null
       const decoded = decodeTcpEnvelopeObject(raw.envelope, decryptor)
       if (!decoded.ok || !decoded.known) return null
-      return { type: 'msg', envelope: decoded.env }
+      return { type: raw.type, envelope: decoded.env }
     }
     case 'msg-ack':
+    case 'msg-stored':
       if (!hasOnlyKeys(raw, ['type', 'ackFor'])) return null
       if (!isBoundedString(raw.ackFor, LIMITS.id)) return null
       return raw as unknown as TcpFrame

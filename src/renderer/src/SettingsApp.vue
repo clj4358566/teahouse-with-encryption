@@ -112,6 +112,7 @@ const sections = computed<Array<{ id: Section; icon: string; label: string; summ
 ]))
 
 const section = ref<Section>('profile')
+let stopOpenNetwork: (() => void) | undefined
 const settings = ref<SettingsView | null>(null)
 const info = ref<AppInfo | null>(null)
 // 关于页「更多信息」折叠（决议 #90）：默认收起开发者向运行时信息
@@ -248,6 +249,33 @@ const modifiedSendKeyLabel = computed(() =>
 const activeNotice = computed(() => (section.value === 'network' ? scanTip.value : ''))
 const hasManualPeers = computed(() => (settings.value?.manualPeers.length ?? 0) > 0)
 const hasScanRanges = computed(() => (settings.value?.scanRangeItems.length ?? 0) > 0)
+const enteredFingerprints = ref<Record<string, string>>({})
+const ownFingerprintInput = ref<HTMLInputElement | null>(null)
+const fingerprintCopyNotice = ref('')
+
+async function copyOwnFingerprint(): Promise<void> {
+  const value = settings.value?.ownEncryptionFingerprint
+  if (!value) return
+  try {
+    await navigator.clipboard.writeText(value)
+    fingerprintCopyNotice.value = tr('已复制')
+  } catch {
+    ownFingerprintInput.value?.focus()
+    ownFingerprintInput.value?.select()
+    fingerprintCopyNotice.value = tr('指纹已选中，请手动复制。')
+  }
+}
+
+async function verifyContactKey(nodeId: string): Promise<void> {
+  const entered = (enteredFingerprints.value[nodeId] ?? '').replace(/\s/g, '').toLowerCase()
+  const updated = await window.pantry.verifyPeerFingerprint(nodeId, entered)
+  if (!updated) {
+    flashSaved(tr('指纹与对端当前公钥不匹配。'))
+    return
+  }
+  delete enteredFingerprints.value[nodeId]
+  syncForm(updated)
+}
 const hasTransfers = computed(() => transfers.value.length > 0)
 const naiveTheme = computed(() => (settings.value?.theme === 'dark' ? darkTheme : null))
 const naiveThemeOverrides = computed(() =>
@@ -271,6 +299,7 @@ const conversationOptions = computed(() => [
 ])
 
 onMounted(async () => {
+  stopOpenNetwork = window.pantry.onSettingsOpenNetwork(() => { section.value = 'network' })
   info.value = await window.pantry.getAppInfo()
   applyPerformanceProfile(info.value)
   await reload()
@@ -283,6 +312,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  stopOpenNetwork?.()
   stopSettings?.()
   if (toastTimer) clearTimeout(toastTimer)
 })
@@ -507,6 +537,10 @@ async function resetAppSettings(): Promise<void> {
       notifications: true,
       manualPeers: [],
       scanRanges: [],
+      autoAddLocalScanRanges: true,
+      shareScanRanges: false,
+      requireEncryption: false,
+      requirePeerAuthentication: false,
       udpPort: DEFAULT_UDP_PORT,
       tcpPort: DEFAULT_TCP_PORT,
       hideOnCapture: true,
@@ -1221,6 +1255,51 @@ async function confirmRemove(cidr: string): Promise<void> {
 
         <section v-else-if="section === 'network'" class="page-section">
           <div class="panel">
+            <div class="setting-line">
+              <div>
+                <strong>{{ tr('仅允许加密通信') }}</strong>
+                <small>{{ tr('重启后生效。对端缺少加密能力或公钥时，无法收发消息、文件或屏幕画面。') }}</small>
+              </div>
+              <NSwitch :value="settings.requireEncryption" @update:value="saveApp({ requireEncryption: $event })" />
+            </div>
+            <div class="setting-line">
+              <div>
+                <strong>{{ tr('要求对端认证') }}</strong>
+                <small>{{ tr('重启后生效，同时要求加密。仅允许与支持认证消息的客户端进行通信。') }}</small>
+              </div>
+              <NSwitch :value="settings.requirePeerAuthentication" @update:value="saveApp({ requirePeerAuthentication: $event })" />
+            </div>
+          </div>
+          <div class="panel">
+            <div class="panel-head">
+              <h2>{{ tr('加密公钥核验') }}</h2>
+              <p>{{ tr('请当面或通过可信渠道向对方索取本机指纹，然后粘贴到对应联系人下。') }}</p>
+            </div>
+            <div class="setting-line">
+              <div class="fingerprint-field">
+                <label for="own-fingerprint"><strong>{{ tr('本机指纹') }}</strong></label>
+                <div v-if="settings.ownEncryptionFingerprint" class="inline-form">
+                  <input id="own-fingerprint" ref="ownFingerprintInput" :value="settings.ownEncryptionFingerprint" readonly spellcheck="false" />
+                  <NButton secondary size="small" @click="copyOwnFingerprint">{{ tr('复制') }}</NButton>
+                </div>
+                <small v-else>{{ tr('本机加密密钥不可用，请检查系统密钥存储后重启。') }}</small>
+                <small v-if="fingerprintCopyNotice" role="status">{{ fingerprintCopyNotice }}</small>
+              </div>
+              <NButton secondary size="small" @click="reload">{{ tr('刷新') }}</NButton>
+            </div>
+            <div v-for="contact in settings.peerEncryptionKeys" :key="contact.nodeId" class="setting-line">
+              <div>
+                <strong>{{ contact.name }}</strong>
+                <small v-if="contact.changed">{{ tr('公钥已变更，新的通信需要重新核验。') }}</small>
+                <small v-else-if="contact.verified">{{ tr('已核验公钥') }}</small>
+              </div>
+              <div v-if="contact.fingerprint && !contact.verified" class="inline-form">
+                <NInput v-model:value="enteredFingerprints[contact.nodeId]" :placeholder="tr('对方提供的指纹')" />
+                <NButton size="small" @click="verifyContactKey(contact.nodeId)">{{ tr('核验') }}</NButton>
+              </div>
+            </div>
+          </div>
+          <div class="panel">
             <div class="panel-head">
               <h2>{{ tr('手动节点') }}</h2>
               <p>{{ tr('跨网段发现失败时，可手动添加对方 IP 或 IP:端口。') }}</p>
@@ -1248,6 +1327,20 @@ async function confirmRemove(cidr: string): Promise<void> {
             <div class="panel-head">
               <h2>{{ tr('网段扫描') }}</h2>
               <p>{{ tr('用于发现同内网不同网段的同事，最大支持 /22。') }}</p>
+            </div>
+            <div class="setting-line">
+              <div>
+                <strong>{{ tr('自动保存本机网段') }}</strong>
+                <small>{{ tr('换网段时自动添加到本机的扫描列表。') }}</small>
+              </div>
+              <NSwitch :value="settings.autoAddLocalScanRanges" @update:value="saveApp({ autoAddLocalScanRanges: $event })" />
+            </div>
+            <div class="setting-line">
+              <div>
+                <strong>{{ tr('共享已保存的扫描网段') }}</strong>
+                <small>{{ tr('与在线节点交换扫描网段。自动保存的本机网段仅保留在本机。') }}</small>
+              </div>
+              <NSwitch :value="settings.shareScanRanges" @update:value="saveApp({ shareScanRanges: $event })" />
             </div>
             <div class="inline-form">
               <NInput
@@ -1802,6 +1895,16 @@ async function confirmRemove(cidr: string): Promise<void> {
 .inline-form > .n-input {
   flex: 1;
   min-width: 0;
+}
+
+.fingerprint-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.fingerprint-field input {
+  flex: 1;
+  font-family: monospace;
 }
 
 .preference-segment {

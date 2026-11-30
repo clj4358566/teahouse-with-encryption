@@ -41,6 +41,10 @@ const avatarBusy = ref(false)
 const avatarFeedback = ref('')
 
 const atMemberCap = computed(() => props.group.members.length >= GROUP_MAX_MEMBERS)
+const memberRows = computed(() => props.group.members.map((id) => ({
+  id,
+  presence: id === props.selfId ? undefined : (peersStore.byId(id)?.online ? 'online' as const : 'offline' as const)
+})))
 const canShowAdmin = computed(() => canRenameGroup(props.group))
 const hasLegacyMembers = computed(() =>
   props.group.members.some(
@@ -302,15 +306,18 @@ async function runUpdate(patch: GroupPatch, failureMessage: string): Promise<boo
     </div>
     <div v-if="adminFeedback && !textDialogKind" class="admin-feedback">{{ adminFeedback }}</div>
     <ul class="members">
-      <li v-for="id in group.members" :key="id">
+      <li v-for="{ id, presence } in memberRows" :key="id">
         <AvatarMark
           class="m-avatar"
           :avatar="avatarOf(id)"
           :avatar-hash="avatarHashOf(id)"
           :name="nameOf(id)"
-          :presence="id === selfId ? undefined : ((peersStore.byId(id)?.online ?? false) ? 'online' : 'offline')"
+          :presence="presence"
         />
         <span class="nm">{{ nameOf(id) }}</span>
+        <span v-if="presence" class="member-presence" :class="{ on: presence === 'online' }">
+          {{ presence === 'online' ? tr('在线') : tr('离线') }}
+        </span>
         <span v-if="id === group.ownerId" class="role-badge owner">{{ tr('群主') }}</span>
         <span v-else-if="group.adminIds.includes(id)" class="role-badge">{{ tr('管理员') }}</span>
         <button
@@ -556,17 +563,14 @@ async function runUpdate(patch: GroupPatch, failureMessage: string): Promise<boo
   flex-shrink: 0;
   font-size: 12px;
 }
-.dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
+.member-presence {
   flex-shrink: 0;
+  color: var(--text-2);
+  font-size: 11px;
+  white-space: nowrap;
 }
-.dot.on {
-  background: var(--online);
-}
-.dot.off {
-  background: var(--offline);
+.member-presence.on {
+  color: var(--online);
 }
 .nm {
   flex: 1;

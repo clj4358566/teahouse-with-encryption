@@ -14,6 +14,14 @@ describe('compareSemver', () => {
     expect(compareSemver('0.2.0', '0.10.0')).toBe(-1)
   })
 
+  it('按 SemVer 比较预发布标识，忽略构建元数据', () => {
+    expect(compareSemver('0.65.1-rc.10', '0.65.1-rc.2')).toBe(1)
+    expect(compareSemver('0.65.1-rc.10', '0.65.1')).toBe(-1)
+    expect(compareSemver('0.65.1-rc', '0.65.1-rc.1')).toBe(-1)
+    expect(compareSemver('0.65.1+linux', '0.65.1+win')).toBe(0)
+    expect(compareSemver('0.65.1-encryption', '0.65-encryption')).toBe(1)
+  })
+
   it('非法/缺段按 0 处理', () => {
     expect(compareSemver('0.27', '0.27.0')).toBe(0)
     expect(compareSemver('', '0.0.0')).toBe(0)

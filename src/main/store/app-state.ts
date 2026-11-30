@@ -1,9 +1,9 @@
 import { initialLanguage, isLanguage } from '../../i18n'
 import type { Language } from '../../shared/i18n'
-import { previewCidrImport, type ScanRangeImportOutcome } from '../../shared/cidr'
+import { normalizeCidr, previewCidrImport, SCAN_MAX_RANGES, type ScanRangeImportOutcome } from '../../shared/cidr'
 import { readFileSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
-import { hostname, userInfo } from 'node:os'
+import { hostname, userInfo, type NetworkInterfaceInfo } from 'node:os'
 import { join } from 'node:path'
 import { atomicWriteJson } from '../util/atomic-write'
 import {
@@ -12,7 +12,6 @@ import {
   isAvatarHash,
   isAvatarPresetValue,
   isShareMode,
-  toProtocolAppVersion,
   type Platform,
   type Profile,
   type ShareMode
@@ -44,6 +43,11 @@ export interface ConfigFile {
   manualPeers: string[]
   /** 网段扫描 CIDR 列表（F-DISC-2 第二板斧） */
   scanRanges: string[]
+  autoAddLocalScanRanges: boolean
+  shareScanRanges: boolean
+  requireEncryption: boolean
+  requirePeerAuthentication: boolean
+  verifiedPeerFingerprints: Record<string, string>
   /** 网段来源元数据：本机新增或经局域网同事低频同步而来 */
   scanRangeSources: Record<string, ScanRangeSourceRecord>
   /** 用户主动移除过的网段，远端再次同步时不自动加回 */
@@ -92,6 +96,7 @@ export interface ScanRangeSourceRecord {
   sourceNodeId?: string
   sourceName?: string
   lastAutoScanAt?: number
+  localOnly?: true
 }
 
 function readJson<T>(path: string): T | null {
@@ -137,7 +142,7 @@ function cleanScanRangeSourceRecord(value: unknown): ScanRangeSourceRecord | nul
       ? raw.lastAutoScanAt
       : undefined
   if (raw.source === 'self') {
-    return { source: 'self', addedAt, lastAutoScanAt }
+    return { source: 'self', addedAt, lastAutoScanAt, ...(raw.localOnly === true ? { localOnly: true as const } : {}) }
   }
   if (raw.source === 'remote' && typeof raw.sourceNodeId === 'string') {
     return {
@@ -235,6 +240,10 @@ export function saveAppSettings(
       | 'notifications'
       | 'manualPeers'
       | 'scanRanges'
+      | 'autoAddLocalScanRanges'
+      | 'shareScanRanges'
+      | 'requireEncryption'
+      | 'requirePeerAuthentication'
       | 'udpPort'
       | 'tcpPort'
       | 'hideOnCapture'
@@ -277,6 +286,10 @@ export function saveAppSettings(
     state.config.scanRanges = next
   }
   if (patch.udpPort !== undefined) state.config.udpPort = patch.udpPort
+  if (patch.autoAddLocalScanRanges !== undefined) state.config.autoAddLocalScanRanges = patch.autoAddLocalScanRanges
+  if (patch.shareScanRanges !== undefined) state.config.shareScanRanges = patch.shareScanRanges
+  if (patch.requireEncryption !== undefined) state.config.requireEncryption = patch.requireEncryption
+  if (patch.requirePeerAuthentication !== undefined) state.config.requirePeerAuthentication = patch.requirePeerAuthentication
   if (patch.tcpPort !== undefined) state.config.tcpPort = patch.tcpPort
   if (patch.hideOnCapture !== undefined) state.config.hideOnCapture = patch.hideOnCapture
   if (patch.autoLaunch !== undefined) state.config.autoLaunch = patch.autoLaunch
@@ -310,6 +323,40 @@ export function importScanRanges(state: AppState, input: unknown): ScanRangeImpo
   if (plan.error) return { ok: false, reason: plan.error }
   saveAppSettings(state, { scanRanges: plan.ranges })
   return { ok: true, added: plan.additions.length }
+}
+
+export function addLocalScanRanges(
+  state: AppState,
+  interfaces: Record<string, NetworkInterfaceInfo[] | undefined>
+): boolean {
+  const config = state.config
+  const ranges = new Set(config.scanRanges)
+  const sources = { ...config.scanRangeSources }
+  const addedAt = Date.now()
+  for (const addresses of Object.values(interfaces)) {
+    for (const address of addresses ?? []) {
+      if (ranges.size >= SCAN_MAX_RANGES) break
+      if (address.family !== 'IPv4' || address.internal || address.address.startsWith('169.254.')) continue
+      const cidr = address.cidr && normalizeCidr(address.cidr)
+      if (!cidr || ranges.has(cidr) || config.ignoredScanRanges[cidr]) continue
+      ranges.add(cidr)
+      sources[cidr] = { source: 'self', addedAt, localOnly: true }
+    }
+  }
+  if (ranges.size === config.scanRanges.length) return false
+  const next = { ...config, scanRanges: [...ranges], scanRangeSources: sources }
+  atomicWriteJson(state.configPath, next)
+  state.config = next
+  return true
+}
+
+export function saveVerifiedPeerFingerprint(state: AppState, nodeId: string, fingerprint: string): void {
+  const next = {
+    ...state.config,
+    verifiedPeerFingerprints: { ...state.config.verifiedPeerFingerprints, [nodeId]: fingerprint }
+  }
+  atomicWriteJson(state.configPath, next)
+  state.config = next
 }
 
 export function addSharedScanRanges(
@@ -385,6 +432,11 @@ export function loadAppState(
       notifications: true,
       manualPeers: [],
       scanRanges: [],
+      autoAddLocalScanRanges: true,
+      shareScanRanges: false,
+      requireEncryption: false,
+      requirePeerAuthentication: false,
+      verifiedPeerFingerprints: {},
       scanRangeSources: {},
       ignoredScanRanges: {},
       udpPort,
@@ -414,6 +466,16 @@ export function loadAppState(
   config.manualPeers = Array.isArray(config.manualPeers)
     ? config.manualPeers.filter((s): s is string => typeof s === 'string')
     : []
+  config.autoAddLocalScanRanges = config.autoAddLocalScanRanges !== false
+  config.shareScanRanges = config.shareScanRanges === true
+  config.requireEncryption = config.requireEncryption === true
+  config.requirePeerAuthentication = config.requirePeerAuthentication === true
+  const fingerprints = config.verifiedPeerFingerprints
+  config.verifiedPeerFingerprints = Object.fromEntries(
+    fingerprints && typeof fingerprints === 'object' && !Array.isArray(fingerprints)
+      ? Object.entries(fingerprints).filter(([id, value]) => id.length > 0 && id.length <= 128 && typeof value === 'string' && /^[0-9a-f]{64}$/.test(value))
+      : []
+  )
   config.scanRanges = Array.isArray(config.scanRanges)
     ? [
         ...new Set(
@@ -515,7 +577,7 @@ export function loadAppState(
     host: hostname(),
     platform: detectPlatform(),
     tcpPort,
-    ver: toProtocolAppVersion(appVersion),
+    ver: appVersion,
     caps
   }
 

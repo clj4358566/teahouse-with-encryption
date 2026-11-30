@@ -39,8 +39,8 @@ export function checkVersionConsistency({ root = process.cwd(), artifactsDir, en
   }
 
   if (artifactsDir) {
-    const expectedPrefix = `Teahouse-${version}-`
     for (const name of collectFiles(resolve(artifactsDir))) {
+      const expectedPrefix = `Teahouse-${version}-`
       if (name.startsWith('Teahouse-') && !name.startsWith(expectedPrefix)) {
         errors.push(`产物文件名 ${name} 未使用版本前缀 ${expectedPrefix}`)
       }

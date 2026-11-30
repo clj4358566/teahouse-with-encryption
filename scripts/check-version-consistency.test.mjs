@@ -46,6 +46,20 @@ describe('checkVersionConsistency', () => {
     expect(result.errors).toContain('package-lock.json 根包版本 1.2.2 与 package.json 1.2.3 不一致')
   })
 
+  it.each(['0.65.1-encryption', '0.65.1-rc.2'])('所有平台产物与版本 %s 一致', (version) => {
+    const root = fixture(version)
+    const artifactsDir = join(root, 'artifacts')
+    mkdirSync(artifactsDir)
+    for (const suffix of ['linux-amd64.deb', 'linux-arm64.deb.manifest.json',
+      'linux-x86_64.AppImage', 'win-x64-setup.exe', 'mac-arm64.dmg']) {
+      writeFileSync(join(artifactsDir, `Teahouse-${version}-${suffix}`), 'fixture')
+    }
+    const options = { root, artifactsDir, env: { GITHUB_REF_TYPE: 'tag', GITHUB_REF_NAME: `v${version}` } }
+    expect(checkVersionConsistency(options).errors).toEqual([])
+    writeFileSync(join(artifactsDir, 'Teahouse-0.65-encryption-linux-arm64.deb'), 'old alias')
+    expect(checkVersionConsistency(options).errors).toHaveLength(1)
+  })
+
   it('报告 Git tag 与包版本漂移', () => {
     const root = fixture()
     const result = checkVersionConsistency({

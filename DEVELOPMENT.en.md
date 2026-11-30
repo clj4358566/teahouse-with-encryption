@@ -175,6 +175,12 @@ The main window has three application tabs: Chat, Contacts, and File Cabinet. Se
 
 Naive UI 2.43.2 is used selectively for standard forms, search, and common actions. It is imported through renderer entry points and styled through the centralized Teahouse theme mapping. Specialized chat, cabinet, capture, and brand surfaces remain project components.
 
+### Local history encryption migration design
+
+Migrate message bodies, queued envelopes, quoted content, and full-text indexes together. Use a separate data key for each profile, protected by the system key store and independent of the communication identity. With the existing SQLite driver, encrypt sensitive fields at the application layer and rebuild search indexes in memory after unlocking. Define separate policies for managed files and thumbnails, copies explicitly saved by users, and exports.
+
+Build and validate the new database before switching atomically. Account for the old database, WAL, temporary files, and backups in rollback and cleanup. Portable backups use a versioned encrypted format and a separate recovery passphrase. Test old-profile recovery, interrupted migration, disk-full errors, unavailable keys, locked search, and residual plaintext. The current implementation migrates communication private keys in packaged macOS and Windows clients. Older clients cannot read migrated identities. Use a separate copy of the pre-upgrade profile when rolling back.
+
 ## Tests and delivery
 
 ```bash

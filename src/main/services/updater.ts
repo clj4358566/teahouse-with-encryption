@@ -1,9 +1,10 @@
 // 局域网 P2P 自更新编排（决议 #166）。
-import type { Platform, Profile, RuntimeArch } from '../../shared/protocol'
-import { CAPS, UPDATE_PACKAGE_MAX_BYTES } from '../../shared/protocol'
+import { createHash, verify, type KeyObject } from 'node:crypto'
+import { createReadStream, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
+import type { Platform, Profile, RuntimeArch, UpdateManifest } from '../../shared/protocol'
+import { CAPS, isUpdateManifest, LIMITS, profileReleaseVersion } from '../../shared/protocol'
 import { compareSemver } from '../util/semver'
-import { readdirSync, statSync } from 'node:fs'
-import { join } from 'node:path'
 
 export interface UpdateSource {
   nodeId: string
@@ -44,11 +45,29 @@ interface PendingUpdateRequest extends UpdateRequestAuthorization {
 }
 
 const UPDATE_REQUEST_TTL_MS = 120_000
+const MANIFEST_SUFFIX = '.manifest.json'
+const MANIFEST_MAX_BYTES = 2048
+const STAGING_PREFIX = '.incoming-'
+export const STAGED_UPDATE_FILE = 'package.download'
+
+export function updateManifestBytes(manifest: Omit<UpdateManifest, 'signature'>): string {
+  const { version, platform, arch, fileName, size, sha256 } = manifest
+  return JSON.stringify(['teahouse-lan-update-v1', version, platform, arch, fileName, size, sha256])
+}
+
+function verifyUpdateManifest(value: unknown, key: KeyObject | null): value is UpdateManifest {
+  if (key?.asymmetricKeyType !== 'ed25519' || !isUpdateManifest(value)) return false
+  const signature = Buffer.from(value.signature, 'base64')
+  return signature.toString('base64') === value.signature &&
+    verify(null, Buffer.from(updateManifestBytes(value)), key, signature)
+}
 
 /** 用户确认后的短期一次性授权，只允许匹配来源与安装包进入隐藏传输。 */
 export class UpdateRequestGate {
   private sequence = 0
   private pending: PendingUpdateRequest | null = null
+
+  constructor(private readonly publicKey: KeyObject | null) {}
 
   begin(request: UpdateRequestAuthorization, now = Date.now()): number {
     const token = ++this.sequence
@@ -60,16 +79,15 @@ export class UpdateRequestGate {
     if (this.pending?.token === token) this.pending = null
   }
 
-  consume(peerId: string, name: string, size: number, now = Date.now()): boolean {
+  consume(peerId: string, name: string, size: number, manifest: unknown, now = Date.now()): boolean {
     const pending = this.pending
     if (!pending) return false
     if (now >= pending.expiresAt) {
       this.pending = null
       return false
     }
-    if (peerId !== pending.nodeId) return false
-    if (!matchesUpdatePackageName(name, pending.version, pending.platform, pending.arch)) return false
-    if (!Number.isSafeInteger(size) || size <= 0 || size > UPDATE_PACKAGE_MAX_BYTES) return false
+    if (peerId !== pending.nodeId || !verifyUpdateManifest(manifest, this.publicKey)) return false
+    if (!matchesRelease(manifest, pending) || manifest.fileName !== name || manifest.size !== size) return false
     this.pending = null
     return true
   }
@@ -86,12 +104,13 @@ export function pickUpdateSource(self: SelfRelease, candidates: SourceCandidate[
     if (!c.online) continue
     if (c.profile.platform !== self.platform) continue
     if (!Array.isArray(c.profile.caps) || !c.profile.caps.includes(CAPS.updateSource)) continue
-    if (compareSemver(c.profile.ver, self.version) <= 0) continue
-    if (best && compareSemver(c.profile.ver, best.version) <= 0) continue
+    const version = profileReleaseVersion(c.profile)
+    if (compareSemver(version, self.version) <= 0) continue
+    if (best && compareSemver(version, best.version) <= 0) continue
     best = {
       nodeId: c.profile.nodeId,
       fromName: c.displayName || c.profile.nick,
-      version: c.profile.ver,
+      version,
       platform: c.profile.platform
     }
   }
@@ -107,62 +126,96 @@ export function shouldServeUpdateRequest(
   if (!requester?.online) return false
   if (requestedPlatform !== self.platform) return false
   if (requester.profile.platform !== self.platform) return false
-  return compareSemver(self.version, requester.profile.ver) > 0
+  return compareSemver(self.version, profileReleaseVersion(requester.profile)) > 0
 }
 
-export function findLocalUpdatePackage(opts: {
+export interface LocalUpdatePackage {
+  path: string
+  manifest: UpdateManifest
+}
+
+export function* findLocalUpdatePackages(opts: {
   dirs: string[]
   version: string
   platform: Platform
-  arch?: RuntimeArch
-}): string | null {
+  arch: RuntimeArch
+  publicKey: KeyObject | null
+}): Generator<LocalUpdatePackage> {
+  if (!opts.publicKey) return
+  const name = updatePackageName(opts.version, opts.platform, opts.arch)
+  if (!name) return
   for (const dir of opts.dirs) {
-    let names: string[]
-    try {
-      names = readdirSync(dir)
-    } catch {
-      continue
-    }
-    const matches = names
-      .filter((name) => matchesUpdatePackageName(name, opts.version, opts.platform, opts.arch))
-      .sort()
-    for (const name of matches) {
-      const path = join(dir, name)
+    const verifiedDir = join(dir, 'verified')
+    const receivedDirs = listEntries(verifiedDir)
+      .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+      .map((entry) => join(verifiedDir, entry.name))
+    for (const sourceDir of [dir, ...receivedDirs]) {
+      const path = join(sourceDir, name)
       try {
-        const st = statSync(path)
-        if (st.isFile() && st.size > 0) return path
+        const manifestPath = `${path}${MANIFEST_SUFFIX}`
+        const sidecar = statSync(manifestPath)
+        if (!sidecar.isFile() || sidecar.size > MANIFEST_MAX_BYTES) continue
+        const manifest: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'))
+        if (!verifyUpdateManifest(manifest, opts.publicKey) || !matchesRelease(manifest, opts)) continue
+        const pkg = statSync(path)
+        if (pkg.isFile() && pkg.size === manifest.size) yield { path, manifest }
       } catch {
-        // 忽略扫描期间消失的文件
+        // 忽略缺少签名、损坏或扫描期间消失的文件。
       }
     }
+  }
+}
+
+function listEntries(dir: string) {
+  try { return readdirSync(dir, { withFileTypes: true }) } catch { return [] }
+}
+
+function matchesRelease(manifest: UpdateManifest, release: SelfRelease & { arch: RuntimeArch }): boolean {
+  return manifest.version === release.version &&
+    manifest.platform === release.platform && manifest.arch === release.arch &&
+    manifest.fileName === updatePackageName(release.version, release.platform, release.arch)
+}
+
+export function updatePackageName(
+  version: string,
+  platform: Platform,
+  arch: RuntimeArch
+): string | null {
+  // 版本来自发现报文时同样不能进入路径拼接，除非它符合安装包命名规则。
+  if (version.length > LIMITS.ver || !/^[0-9][0-9A-Za-z.+-]*$/.test(version)) return null
+  if (platform === 'win') {
+    return `Teahouse-${version}-win-${arch}-setup.exe`
+  }
+  if (platform === 'linux') {
+    const debArch = arch === 'x64' ? 'amd64' : arch === 'arm64' ? 'arm64' : null
+    if (debArch) return `Teahouse-${version}-linux-${debArch}.deb`
   }
   return null
 }
 
-export function matchesUpdatePackageName(
-  name: string,
-  version: string,
-  platform: Platform,
-  arch?: RuntimeArch
-): boolean {
-  if (platform === 'win') {
-    if (arch) return name === `Teahouse-${version}-win-${arch}-setup.exe`
-    return (
-      name === `Teahouse-${version}-win-x64-setup.exe` ||
-      name === `Teahouse-${version}-win-ia32-setup.exe` ||
-      name === `Teahouse-${version}-win-arm64-setup.exe`
-    )
+export async function updatePackageHashMatches(path: string, manifest: UpdateManifest): Promise<boolean> {
+  const hash = createHash('sha256')
+  let size = 0
+  for await (const chunk of createReadStream(path)) {
+    size += chunk.length
+    if (size > manifest.size) return false
+    hash.update(chunk)
   }
-  if (platform === 'linux') {
-    if (arch) {
-      const debArch = arch === 'x64' ? 'amd64' : arch === 'arm64' ? 'arm64' : null
-      if (!debArch) return false
-      return name === `Teahouse-${version}-linux-${debArch}.deb`
-    }
-    return (
-      name === `Teahouse-${version}-linux-amd64.deb` ||
-      name === `Teahouse-${version}-linux-arm64.deb`
-    )
-  }
-  return false
+  return size === manifest.size && hash.digest('hex') === manifest.sha256
+}
+
+export function stageUpdatePackage(updateDir: string): string {
+  const verifiedDir = join(updateDir, 'verified')
+  mkdirSync(verifiedDir, { recursive: true })
+  return mkdtempSync(join(verifiedDir, STAGING_PREFIX))
+}
+
+/** 仅在安装包通过哈希校验后调用。原子改名让安装包与清单同时可见。 */
+export function publishUpdatePackage(stagingDir: string, manifest: UpdateManifest): string {
+  const stageName = basename(stagingDir)
+  writeFileSync(join(stagingDir, `${manifest.fileName}${MANIFEST_SUFFIX}`), JSON.stringify(manifest), { flag: 'wx' })
+  renameSync(join(stagingDir, STAGED_UPDATE_FILE), join(stagingDir, manifest.fileName))
+  const published = join(dirname(stagingDir), stageName.slice(STAGING_PREFIX.length))
+  renameSync(stagingDir, published)
+  return join(published, manifest.fileName)
 }

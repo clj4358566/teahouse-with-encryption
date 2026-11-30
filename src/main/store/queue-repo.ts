@@ -5,6 +5,7 @@ import type { QueueStore } from '../net/messenger'
 export class QueueRepo implements QueueStore {
   private readonly enqueueStmt: DatabaseT.Statement
   private readonly listStmt: DatabaseT.Statement
+  private readonly listRecipientsStmt: DatabaseT.Statement
   private readonly removeStmt: DatabaseT.Statement
   private readonly pruneTtlStmt: DatabaseT.Statement
   private readonly overflowPeersStmt: DatabaseT.Statement
@@ -18,6 +19,7 @@ export class QueueRepo implements QueueStore {
     this.listStmt = db.prepare(
       'SELECT msg_id, envelope FROM send_queue WHERE peer_id = ? ORDER BY created'
     )
+    this.listRecipientsStmt = db.prepare('SELECT peer_id FROM send_queue WHERE msg_id = ?')
     this.removeStmt = db.prepare('DELETE FROM send_queue WHERE msg_id = ? AND peer_id = ?')
     this.pruneTtlStmt = db.prepare(
       'DELETE FROM send_queue WHERE created < ? RETURNING msg_id, peer_id'
@@ -44,6 +46,10 @@ export class QueueRepo implements QueueStore {
 
   remove(msgId: string, peerId: string): void {
     this.removeStmt.run(msgId, peerId)
+  }
+
+  listRecipients(msgId: string): string[] {
+    return (this.listRecipientsStmt.all(msgId) as Array<{ peer_id: string }>).map((row) => row.peer_id)
   }
 
   prune(ttlMs: number, maxPerPeer: number): Array<{ msgId: string; peerId: string }> {

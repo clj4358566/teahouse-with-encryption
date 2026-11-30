@@ -14,6 +14,7 @@ permissions:
 env:
   CI: "true"
   NO_UPDATE_NOTIFIER: "1"
+  PANTRY_UPDATE_PUBLIC_KEY: ${{ vars.PANTRY_UPDATE_PUBLIC_KEY }}
   ELECTRON_MIRROR: "https://github.com/electron/electron/releases/download/"
   ELECTRON_BUILDER_BINARIES_MIRROR: "https://github.com/electron-userland/electron-builder-binaries/releases/download/"
 
@@ -522,6 +523,12 @@ jobs:
         if: steps.release.outputs.skip != 'true'
         run: npm run check:version -- --artifacts artifacts
 
+      - name: 为内网更新安装包生成发布者签名清单
+        if: steps.release.outputs.skip != 'true'
+        env:
+          PANTRY_UPDATE_SIGNING_KEY: ${{ secrets.PANTRY_UPDATE_SIGNING_KEY }}
+        run: node scripts/sign-lan-update.mjs --release-artifacts artifacts
+
       - name: 创建带注释的版本 tag
         if: steps.release.outputs.mode == 'main' && steps.release.outputs.skip != 'true'
         shell: bash
@@ -659,6 +666,9 @@ jobs:
             echo ""
             echo "> 每个平台产物附 SHA-256 校验清单（\`SHA256SUMS-*.txt\`）。"
             echo "> Each platform includes a SHA-256 checksum manifest."
+            echo ""
+            echo "> 内网更新请同时下载 Windows NSIS 或 Linux deb 安装包及同名的 \`.manifest.json\` 发布者签名清单。"
+            echo "> For LAN updates, download the Windows NSIS installer or Linux deb and its matching \`.manifest.json\` publisher signature."
             echo ""
             echo "> macOS 构建未签名；首次打开需在「系统设置 → 隐私与安全性」中允许，或执行 \`xattr -dr com.apple.quarantine /Applications/Teahouse.app\`。"
             echo "> The macOS build is unsigned; approve it under System Settings → Privacy & Security on first launch, or run the command above."

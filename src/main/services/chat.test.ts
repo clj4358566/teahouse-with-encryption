@@ -1,11 +1,14 @@
 import type { ScreenRecord, ScreenState } from '../../shared/remote-view'
 import { screenRecordText } from '../../i18n/messages'
 import { EventEmitter } from 'node:events'
-import { describe, expect, it } from 'vitest'
-import type { Envelope, GroupMeta, MsgPayload } from '../../shared/protocol'
+import { describe, expect, it, vi } from 'vitest'
+import { MSG_TYPES, type Envelope, type GroupMeta, type MsgPayload, type Profile } from '../../shared/protocol'
 import type { ConversationView } from '../../shared/ipc'
 import { ChatService } from './chat'
-import type { Messenger, SendOutcome } from '../net/messenger'
+import { Messenger, type SendOutcome } from '../net/messenger'
+import { PeerRegistry } from '../net/peer-registry'
+import type { UdpChannel } from '../net/udp'
+import { makeEnvelope } from '../net/codec'
 import type { ConvRepo } from '../store/conv-repo'
 import type { GroupRepo } from '../store/group-repo'
 import type { MsgRepo, MsgRow, NewMessage } from '../store/msg-repo'
@@ -177,6 +180,52 @@ describe('ChatService 会话设置', () => {
 })
 
 describe('ChatService 撤回', () => {
+  it.each([true, false])('移出成员后撤回，成员再上线只收到撤回指令（有原收件人快照：%s）', async (hasSnapshot) => {
+    const removed = 'removed-peer'
+    const records = new Map<string, Map<string, string>>()
+    const registry = new PeerRegistry('node-self')
+    const received: Envelope[] = []
+    const address = { address: '127.0.0.1', port: 17878, family: 'IPv4', size: 0 }
+    const udp = Object.assign(new EventEmitter(), {
+      sendBuffer(buffer: Buffer) {
+        const envelope = JSON.parse(buffer.toString()) as Envelope
+        received.push(envelope)
+        queueMicrotask(() => udp.emit('envelope', makeEnvelope(MSG_TYPES.ack, removed, { ackFor: envelope.id }), true, address))
+      }
+    })
+    const messenger = new Messenger({ udp: udp as unknown as UdpChannel, registry, selfId: 'node-self',
+      queue: {
+        enqueue(id, peerId, json) {
+          const jobs = records.get(peerId) ?? new Map<string, string>()
+          jobs.set(id, json)
+          records.set(peerId, jobs)
+        },
+        listByPeer: (peerId) => [...records.get(peerId) ?? []].map(([msgId, envelopeJson]) => ({ msgId, envelopeJson })),
+        listRecipients: (id) => [...records].filter(([, jobs]) => jobs.has(id)).map(([peerId]) => peerId),
+        remove: (id, peerId) => { records.get(peerId)?.delete(id) },
+        prune: () => []
+      },
+      dedup: { has: () => false, add: () => {}, prune: () => {} }
+    })
+    const original = { ...makeEnvelope(MSG_TYPES.msg, 'node-self', { kind: 'group-text', text: '原文', groupId: 'g', groupRev: 1 }), id: 'msg-original' }
+    expect(await messenger.sendUserMessage(removed, original)).toBe('queued')
+    const repo = new FakeMsgRepo()
+    repo.rows.set(original.id, makeRow({ conv_id: 'group:g', group_delivery: hasSnapshot ? JSON.stringify({ [removed]: 'queued' }) : null }))
+    const chat = new ChatService({ selfId: 'node-self', messenger,
+      convRepo: new FakeConvRepo() as unknown as ConvRepo, msgRepo: repo as unknown as MsgRepo,
+      groupRepo: new FakeGroupRepo({ rev: 2, members: ['node-self', 'remaining-peer'] } as GroupMeta) as unknown as GroupRepo
+    })
+    expect(chat.recall(original.id)).toBe(true)
+    expect(records.get(removed)?.has(original.id)).toBe(false)
+    await vi.waitFor(() => expect(records.get(removed)?.size).toBe(1))
+    registry.touch(removed, address.address, address.port, {
+      nodeId: removed, nick: 'Removed', company: '', dept: '', team: '', avatar: -1, profileRev: 1,
+      host: '', platform: 'linux', tcpPort: 17879, ver: '0', caps: []
+    } satisfies Profile)
+    await vi.waitFor(() => expect(records.get(removed)?.size).toBe(0))
+    expect(received.map((env) => env.payload)).toEqual([{ kind: 'recall', targetId: original.id, groupId: 'g', groupRev: 2, resend: true }])
+  })
+
   it('撤回已排队的单聊消息时，先移除原文补发队列再发送 recall 指令', async () => {
     const msgRepo = new FakeMsgRepo()
     msgRepo.rows.set('msg-original', makeRow())

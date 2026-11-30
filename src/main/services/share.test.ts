@@ -12,6 +12,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import {
   evaluateShareRoot,
   fitSharePage,
+  fitShareReplyForUdp,
   listShareDirectory,
   resolveWithinRoot,
   sanitizeSharePath,
@@ -21,14 +22,21 @@ import {
   shareUploadDirName,
   type ShareGrantsStore
 } from './share'
+import { decode, encode, makeEnvelope } from '../net/codec'
+import { generateEncIdentity, makeEnvelopeDecryptor, sealIfNeeded } from '../net/e2e'
 import {
+  CAPS,
+  MSG_TYPES,
+  UDP_MAX_PAYLOAD,
   SHARE_DIR_MAX_ENTRIES,
   SHARE_GET_MAX_PATHS,
   SHARE_LIST_PAGE,
   SHARE_LIST_RATE_MAX,
   SHARE_PUT_MAX_BYTES,
   SHARE_SNAPSHOT_TTL,
+  type Profile,
   type ShareEntry,
+  type SharePayload,
   type ShareMode
 } from '../../shared/protocol'
 import type { ShareGrantRecord } from '../store/share-grants-repo'
@@ -315,6 +323,36 @@ describe('fitSharePage（分页，§8.2）', () => {
     expect(Buffer.byteLength(JSON.stringify(page), 'utf8')).toBeLessThanOrEqual(32 * 1024)
     const huge: ShareEntry[] = [entry('巨'.repeat(255))]
     expect(fitSharePage(huge, 0)).toHaveLength(1)
+  })
+
+  it('按加密后的 UDP 大小分页，并按旧协议偏移完整取回目录', () => {
+    const owner = generateEncIdentity('owner')
+    const viewer = generateEncIdentity('viewer')
+    const peer: Profile = { nodeId: viewer.nodeId, nick: 'viewer', company: '', dept: '', team: '',
+      host: 'viewer', avatar: -1, profileRev: 1, platform: 'win', tcpPort: 17879,
+      ver: '0.65-encryption', caps: [CAPS.e2e, CAPS.fileCabinet], encPub: viewer.publicB64 }
+    const entries = Array.from({ length: 24 }, (_, i) => entry(`第${i}份测试文件.txt`))
+    const listPage = (offset: number, items = entries.slice(offset)): Extract<SharePayload, { op: 'list-ok' }> => ({
+      op: 'list-ok', reqId: 'req-1', path: '', perm: 'read', snapshotId: 'snapshot-1', offset,
+      total: entries.length, truncated: false, entries: items
+    })
+    const wire = (page: SharePayload) => encode(sealIfNeeded(makeEnvelope(MSG_TYPES.share, owner.nodeId, page),
+      viewer.nodeId, peer, owner))
+    const fits = (page: SharePayload) => wire(page).length <= UDP_MAX_PAYLOAD
+    expect(fits(listPage(0))).toBe(false)
+    const received: ShareEntry[] = []
+    while (received.length < entries.length) {
+      const page = fitShareReplyForUdp(listPage(received.length), fits)
+      expect(page.entries.length).toBeGreaterThan(0)
+      expect(page.snapshotId).toBe('snapshot-1')
+      expect(page.total).toBe(entries.length)
+      expect(fits(page)).toBe(true)
+      expect(decode(wire(page), makeEnvelopeDecryptor(viewer))).toMatchObject({ ok: true, env: { payload: page } })
+      received.push(...page.entries)
+    }
+    expect(received).toEqual(entries)
+    const tooLarge = listPage(0, [entry('巨'.repeat(255)), entry('next')])
+    expect(fitShareReplyForUdp(tooLarge, fits)).toBe(tooLarge)
   })
 })
 

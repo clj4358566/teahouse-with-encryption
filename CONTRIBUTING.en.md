@@ -135,6 +135,33 @@ Keep `package.json`, the root and top-level versions in `package-lock.json`, the
 
 After a push to `main`, once every platform job and artifact version check succeeds, the workflow creates an annotated `v<version>` tag from `package.json` and publishes a GitHub Release; publication is skipped if that tag already exists remotely. Pushing a `v*` tag still creates or updates the Release, and the tag must match the package version. Manual dispatch publishes only on a `v*` tag. Publishing jobs run serially; builds remain unrestricted and are not canceled. Platform packages still require smoke tests on the target operating systems before a production rollout.
 
+### Publishing LAN updates
+
+Generate an Ed25519 key in a controlled directory outside the repository. Use the same key pair for later releases.
+
+```sh
+umask 077
+cd /secure
+openssl genpkey -algorithm Ed25519 -out publisher-private.pem
+openssl pkey -in publisher-private.pem -pubout -out publisher-public.pem
+openssl pkey -pubin -in publisher-public.pem -outform DER | openssl base64 -A
+```
+
+Configure two values in GitHub Actions.
+
+- Set the repository variable `PANTRY_UPDATE_PUBLIC_KEY` to the single-line Base64 public key from the previous step. The build embeds it in the client.
+- Set the Actions secret `PANTRY_UPDATE_SIGNING_KEY` to the complete private key PEM, including headers and line breaks. Only the release signing step receives it. Keep it out of the repository, build artifacts, and logs.
+
+After packaging and version validation, the release job checks that the keys match. It generates `<installer filename>.manifest.json` for Windows NSIS x64 and ia32 and Linux deb x64 and arm64 and uploads each manifest with its installer to GitHub Release. The job stops before publishing if a key or installer is missing or if the keys differ. Deploy the first client with signed LAN updates through a trusted channel.
+
+For a manual release, use the same signing tool with the matching release checkout and private key in the signing environment.
+
+```sh
+node scripts/sign-lan-update.mjs /secure/publisher-private.pem release/Teahouse-0.65.1-linux-amd64.deb
+```
+
+Copy the installer and its generated `<installer filename>.manifest.json` into `data/updates/` under the user data directory of a source on the matching version, then restart the source. The receiving client saves the verified package and manifest under `data/updates/verified/` for manual installation.
+
 ## Troubleshooting
 
 If `npm install` on macOS reports `Electron failed to install correctly`, npm may have mishandled symlinks in the Electron archive. Extract the cached Electron 22.3.27 arm64 zip with `ditto` inside `node_modules/electron`, then write the executable path without a trailing newline:

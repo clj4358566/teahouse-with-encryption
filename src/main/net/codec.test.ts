@@ -67,6 +67,12 @@ function makeProfile(overrides: Partial<Profile> = {}): Profile {
 }
 
 describe('codec', () => {
+  it.each(['0.65-encryption', '0.65.1-encryption', '0.65.1-rc.2'])('发现报文保留完整版本号 %s', (ver) => {
+    const result = decode(encode(makeEnvelope(MSG_TYPES.entry, 'node-aaaa', {
+      profile: makeProfile({ ver })
+    })))
+    expect(result).toMatchObject({ ok: true, env: { payload: { profile: { ver } } } })
+  })
   it('entry 报文编解码往返', () => {
     const env = makeEnvelope<ProfilePayload>(MSG_TYPES.entry, 'node-aaaa', {
       profile: makeProfile()
@@ -696,6 +702,23 @@ describe('codec', () => {
       purpose: 'update'
     })
     expect(decode(encode(updateOffer))).toMatchObject({ ok: true, known: true })
+    const signedOffer = {
+      ...updateOffer.payload,
+      updateManifest: {
+        version: '0.28.0', platform: 'linux', arch: 'x64', fileName: 'Teahouse-0.28.0-linux-amd64.deb',
+        size: GROUP_IMG_AUTO_ACCEPT + 1, sha256: '0'.repeat(64), signature: 'A'.repeat(86) + '=='
+      }
+    }
+    expect(decode(encode({ ...updateOffer, payload: signedOffer })).ok).toBe(true)
+    for (const payload of [
+      { ...signedOffer, purpose: 'share-get' },
+      { ...signedOffer, total: 2 },
+      { ...signedOffer, updateManifest: { ...signedOffer.updateManifest, sha256: 'invalid' } },
+      { ...signedOffer, updateManifest: { ...signedOffer.updateManifest, signature: 'invalid' } },
+      { ...signedOffer, updateManifest: { ...signedOffer.updateManifest, unsignedField: 'extra' } }
+    ]) {
+      expect(decode(encode({ ...updateOffer, payload })).ok).toBe(false)
+    }
 
     const oversized = makeEnvelope<FileCtlPayload>(MSG_TYPES.fileCtl, 'node-aaaa', {
       op: 'offer',

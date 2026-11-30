@@ -61,6 +61,7 @@ export const TIMINGS = {
   gossipPacketInterval: 50,
   /** msg 的 ACK 退避重传间隔（§7.2）：发送后依次等待，仍无 ACK 即入补发队列 */
   ackRetrySchedule: [1_000, 2_000, 4_000] as number[],
+  storedTextRetryDelay: 5_000,
   /** 补发队列保留时长 / 单节点上限（决议 #6） */
   queueTtl: 7 * 24 * 3_600_000,
   queueMaxPerPeer: 200,
@@ -111,7 +112,7 @@ export const LIMITS = {
   dept: 32,
   team: 32,
   host: 64,
-  ver: 16,
+  ver: 64,
   caps: 16,
   capItem: 16,
   type: 32,
@@ -131,15 +132,7 @@ export const LIMITS = {
 export type Platform = 'win' | 'mac' | 'linux'
 export type RuntimeArch = 'x64' | 'ia32' | 'arm64'
 
-/** 资料报文与安装包文件名中的应用版本（≤ LIMITS.ver，便于旧端校验）。
- * package.json 因 electron-builder 需要合法 semver，使用 0.65.0-encryption。 */
-export const PROTOCOL_APP_VERSION = '0.65-encryption'
-export const PACKAGE_APP_VERSION = '0.65.0-encryption'
-
-/** 把 Electron/package 版本映射为协议资料里的短版本。 */
-export function toProtocolAppVersion(appVersion: string): string {
-  return appVersion === PACKAGE_APP_VERSION ? PROTOCOL_APP_VERSION : appVersion
-}
+export const LEGACY_PROFILE_VERSION_LIMIT = 16
 
 /** 节点资料（protocol §3），随 entry / alive / profile 报文携带 */
 export interface Profile {
@@ -157,18 +150,24 @@ export interface Profile {
   host: string
   platform: Platform
   tcpPort: number
-  /** 应用版本，"内网有新版"提示的依据 */
+  /** 发现报文中保留旧客户端能读取的版本。 */
   ver: string
+  /** 当完整应用版本超过旧版上限时携带。 */
+  releaseVer?: string
   /** 能力声明，供未来扩展探测 */
   caps: string[]
   /** 长期 X25519 公钥（标准 base64，32 字节）；仅声明 enc1 的节点携带 */
   encPub?: string
 }
 
+export function profileReleaseVersion(profile: Profile): string {
+  return profile.releaseVer ?? profile.ver
+}
+
 /** caps 能力位（protocol §3 / 决议 #166）：声明本节点能力，供对端探测；入站未知位忽略。 */
 export const CAPS = {
   /** 可作为本平台更新源：运行于可分发形态（nsis 自留安装器 / deb 自重打包），能向同平台同架构低版本节点提供安装包。 */
-  updateSource: 'upd1',
+  updateSource: 'upd2',
   /** 私聊文件支持发送方在文件卡片上请求免确认直接接收（收端仍受本地开关控制）。 */
   fileDirect: 'fd1',
   /** 支持 file-ctl offer.msgId，并可撤回图片 / 未完成文件。 */
@@ -191,7 +190,8 @@ export const CAPS = {
   remoteView: 'rv1',
   remoteShare: 'rvs1',
   /** 按对端加密（enc1）：对用户内容/文件控制/屏幕控制等做 X25519+AES-256-GCM；发现层仍明文。 */
-  e2e: 'enc1'
+  e2e: 'enc1',
+  authenticatedText: 'at1'
 } as const
 
 /**
@@ -418,8 +418,8 @@ export const SHARE_PATH_MAX = 1024
 export const SHARE_NAME_MAX = 255
 /** 单次 get 可请求的条目数上限 */
 export const SHARE_GET_MAX_PATHS = 64
-/** list / get 未收到应答即超时，可手动重试 */
-export const SHARE_REQ_TIMEOUT = 8_000
+/** 请求送达后等待 list / get 应答的上限，覆盖 TCP 优先失败后的完整传输重试。 */
+export const SHARE_REQ_TIMEOUT = 22_000
 /** 同一对端列目录限流（决议 #276）：10 秒 5 次，超限回 deny{busy} */
 export const SHARE_LIST_RATE_WINDOW = 10_000
 export const SHARE_LIST_RATE_MAX = 5
@@ -495,6 +495,31 @@ export const GROUP_IMG_AUTO_ACCEPT = 10 * 1024 * 1024
 /** 表格图片消息原始 TSV 文字视图上限（决议 #190） */
 export const TABLE_TEXT_LIMIT_BYTES = TEXT_TCP_LIMIT
 
+export interface UpdateManifest {
+  version: string
+  platform: Platform
+  arch: RuntimeArch
+  fileName: string
+  size: number
+  sha256: string
+  signature: string
+}
+
+export function isUpdateManifest(value: unknown): value is UpdateManifest {
+  if (!value || typeof value !== 'object' || Object.keys(value).length !== 7) return false
+  const m = value as Partial<UpdateManifest>
+  return typeof m.version === 'string' && m.version.length <= LIMITS.ver &&
+    /^[0-9][0-9A-Za-z.+-]*$/.test(m.version) &&
+    (m.platform === 'win' || m.platform === 'linux') &&
+    (m.arch === 'x64' || m.arch === 'ia32' || m.arch === 'arm64') &&
+    typeof m.fileName === 'string' && m.fileName.length <= 255 &&
+    /^[0-9A-Za-z.+-]+$/.test(m.fileName) &&
+    typeof m.size === 'number' && Number.isSafeInteger(m.size) &&
+    m.size > 0 && m.size <= UPDATE_PACKAGE_MAX_BYTES &&
+    typeof m.sha256 === 'string' && /^[0-9a-f]{64}$/.test(m.sha256) &&
+    typeof m.signature === 'string' && /^[A-Za-z0-9+/]{86}==$/.test(m.signature)
+}
+
 export interface FileCtlOffer {
   op: 'offer'
   transferId: string
@@ -513,6 +538,8 @@ export interface FileCtlOffer {
    * share-get / share-put：共享文件柜的下载与上传（决议 #275，同样不入聊天、不套领取期限）。
    */
   purpose?: 'image' | 'sticker' | 'update' | 'share-get' | 'share-put'
+  /** 仅 purpose=update，接收方按构建时预置的发布公钥验签。 */
+  updateManifest?: UpdateManifest
   /** 普通文件领取截止时间（发送端 Unix 毫秒）；自动媒体/更新包禁止携带。 */
   expiresAt?: number
   /** 表格图片消息的原始 TSV 文字视图；仅 purpose=image 单图可携带。 */
@@ -581,13 +608,16 @@ export interface WaitFrame {
   type: 'wait'
 }
 export interface TcpMsgFrame {
-  type: 'msg'
+  type: 'msg' | 'msg-store'
   envelope: Envelope
 }
 export interface TcpMsgAckFrame {
-  type: 'msg-ack'
+  type: 'msg-ack' | 'msg-stored'
   ackFor: string
 }
+
+/** 已认证、但接收端尚未保存文本的结果。旧端统一返回 not-stored。 */
+export type StoredTextResult = 'stored' | 'group-state-pending' | 'storage-failed' | 'not-member' | 'rejected'
 /** TCP 按连接加密握手（双方临时 X25519 + 长期密钥认证） */
 export interface EncHelloFrame {
   type: 'enc-hello'
@@ -642,7 +672,15 @@ export function isScreenSize(width: unknown, height: unknown): boolean {
     (width as number) <= SCREEN_MAX_EDGE && (height as number) <= SCREEN_MAX_EDGE &&
     (width as number) * (height as number) <= SCREEN_MAX_PIXELS
 }
+export interface DiscoveryTcpFrame {
+  type: 'discover' | 'discover-ok'
+  nonce: string
+  profile: Profile
+  udpPort: number
+}
+
 export type TcpFrame =
+  | DiscoveryTcpFrame
   | ScreenTcpFrame
   | PullFrame
   | PullOkFrame

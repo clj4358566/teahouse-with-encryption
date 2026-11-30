@@ -112,6 +112,8 @@ const api: PantryApi = {
   forwardMessage: (msgId: string, targets: ForwardTarget[]): Promise<ForwardResult> =>
     ipcRenderer.invoke(IpcChannels.msgForward, msgId, targets),
   getSettings: (): Promise<SettingsView> => ipcRenderer.invoke(IpcChannels.settingsGet),
+  verifyPeerFingerprint: (nodeId: string, fingerprint: string): Promise<SettingsView | null> =>
+    ipcRenderer.invoke(IpcChannels.settingsVerifyPeer, nodeId, fingerprint),
   saveProfile: (submit: ProfileSubmit): Promise<SettingsView> =>
     ipcRenderer.invoke(IpcChannels.settingsSaveProfile, submit),
   pickAvatarSource: (): Promise<AvatarSourcePick | null> =>
@@ -236,7 +238,7 @@ const api: PantryApi = {
     ipcRenderer.invoke(IpcChannels.netScanAllRanges),
   setPeerRemark: (nodeId: string, remark: string): Promise<void> =>
     ipcRenderer.invoke(IpcChannels.peersSetRemark, nodeId, remark),
-  openSettings: (): Promise<void> => ipcRenderer.invoke(IpcChannels.uiOpenSettings),
+  openSettings: (section?: 'network'): Promise<void> => ipcRenderer.invoke(IpcChannels.uiOpenSettings, section),
   settingsReady: (): void => ipcRenderer.send(IpcChannels.uiSettingsReady),
   openCabinet: (peerId?: string): Promise<void> =>
     ipcRenderer.invoke(IpcChannels.uiOpenCabinet, peerId ?? null),
@@ -259,6 +261,7 @@ const api: PantryApi = {
   getGroup: (groupId: string): Promise<GroupView | null> =>
     ipcRenderer.invoke(IpcChannels.groupGet, groupId),
   listGroups: (): Promise<GroupView[]> => ipcRenderer.invoke(IpcChannels.groupList),
+  getGroupEncryptionBlocks: (groupId: string) => ipcRenderer.invoke(IpcChannels.groupEncryptionBlocks, groupId),
   sendGroupText: (groupId: string, text: string, mentions?: string[], replyTo?: string): Promise<MessageView | null> =>
     // 剥离 Vue/Pinia 响应式代理：结构化克隆无法克隆 Proxy，会抛 "An object could not be cloned"
     ipcRenderer.invoke(
@@ -306,6 +309,7 @@ const api: PantryApi = {
     subscribe<CaptureFailureNotice>(IpcEvents.captureFailed, listener),
   onOpenConv: (listener) => subscribe<string>(IpcEvents.openConv, listener),
   onSettingsUpdated: (listener) => subscribe<SettingsView>(IpcEvents.settingsUpdated, listener),
+  onSettingsOpenNetwork: (listener) => subscribe<void>(IpcEvents.settingsOpenNetwork, listener),
   onAvatarReady: (listener) => subscribe<string>(IpcEvents.avatarReady, listener),
   onSettingsWindowState: (listener) =>
     subscribe<boolean>(IpcEvents.settingsWindowState, listener),

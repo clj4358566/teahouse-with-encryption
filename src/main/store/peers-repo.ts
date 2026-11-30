@@ -1,5 +1,6 @@
 import type DatabaseT from 'better-sqlite3'
 import type { Platform, Profile } from '../../shared/protocol'
+import { profileReleaseVersion } from '../../shared/protocol'
 import type { PeerRecord } from '../net/peer-registry'
 
 // 联系人持久化（F-DISC-7 历史联系人持久保留）。
@@ -91,7 +92,7 @@ export class PeersRepo {
       tcpPort: p.tcpPort,
       profileRev: p.profileRev,
       caps: JSON.stringify(p.caps),
-      ver: p.ver,
+      ver: profileReleaseVersion(p),
       now: Date.now(),
       lastSeen: record.lastSeen,
       encPub: p.encPub ?? ''

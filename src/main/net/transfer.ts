@@ -12,6 +12,7 @@ import {
   type PullFrame,
   type PullOkFrame,
   type ScreenOpenFrame,
+  type StoredTextResult,
   type TcpFrame
 } from '../../shared/protocol'
 import { encodeFrame, FrameReader } from './frame'
@@ -19,6 +20,7 @@ import {
   acceptTcpServerEncryption,
   feedTcpPlain,
   startTcpClientEncryption,
+  tcpLayerActive,
   type EncIdentity,
   type TcpE2eContext
 } from './e2e'
@@ -35,16 +37,20 @@ export interface OutgoingFile {
 }
 
 export interface OutgoingLookup {
+  receiveDiscovery?: (frame: import('../../shared/protocol').DiscoveryTcpFrame, host: string) => import('../../shared/protocol').DiscoveryTcpFrame | null
   /** 仅 accepted 状态的传输可被拉取；返回 null 拒绝 */
-  resolve(transferId: string, fileId: string): OutgoingFile | null
+  resolve(transferId: string, fileId: string, authenticatedPeer?: string): OutgoingFile | null
   /** 超长文本 TCP 控制帧入口；返回 true 表示已接收并应 ACK */
-  receiveMessage?: (env: Envelope, remoteAddress: string) => boolean
+  receiveMessage?: (env: Envelope, remoteAddress: string, authenticatedPeer?: string) => boolean
+  receiveStoredText?: (env: Envelope, authenticatedPeer: string) => StoredTextResult
   /** 同一监听端口的屏幕连接：只在首帧分流，不占文件供流槽。 */
   openScreen?: (socket: Socket, frame: ScreenOpenFrame) => ((frame: TcpFrame) => void) | null
   /** 对端是否声明 tw1（决议 #211）：只有声明者才能收 wait 帧，旧端遇未知帧型会断链 */
   supportsWait?: (peerId: string) => boolean
   /** 双方均支持 enc1 时，TCP 连接先做加密握手再走原有帧/裸流 */
   e2e?: TcpE2eContext
+  requireEncryption?: () => boolean
+  requiresEncryptedPeer?: (peerId: string) => boolean
 }
 
 export type ReadStreamFactory = (
@@ -236,6 +242,7 @@ export class TransferServer extends EventEmitter {
     let waitTimer: ReturnType<typeof setInterval> | null = null
     const socketTransfers = new Set<string>()
     let firstFrame = true
+    let authenticatedPeer: string | undefined
     let screenFrames: ((frame: TcpFrame) => void) | null = null
 
     const trackTransfer = (transferId: string): void => {
@@ -275,19 +282,33 @@ export class TransferServer extends EventEmitter {
 
     const reader = new FrameReader(
       (frame) => {
-        if (socket.destroyed) return
-        if (firstFrame && frame.type === 'enc-hello') {
+        if (socket.destroyed || socket.writableEnded) return
+        if (frame.type === 'discover' || frame.type === 'discover-ok') {
+          const response = firstFrame && !authenticatedPeer && frame.type === 'discover'
+            ? this.lookup.receiveDiscovery?.(frame, socket.remoteAddress ?? '')
+            : null
           firstFrame = false
-          if (reader.bufferedLength() > 0 || !this.lookup.e2e) {
+          if (response) socket.end(encodeFrame(response))
+          else socket.destroy()
+          return
+        }
+        if (frame.type === 'enc-hello') {
+          if (!firstFrame || authenticatedPeer || reader.bufferedLength() > 0 || !this.lookup.e2e) {
             reader.abort('enc-handshake')
             socket.destroy()
             return
           }
           acceptTcpServerEncryption(frame, socket, this.lookup.e2e)
+          if (tcpLayerActive(socket)) authenticatedPeer = frame.from
+          return
+        }
+        if (this.lookup.requireEncryption?.() && !tcpLayerActive(socket)) {
+          socket.destroy()
           return
         }
         if (screenFrames) { screenFrames(frame); return }
         if (firstFrame && frame.type === 'screen-open') {
+          if (authenticatedPeer ? frame.from !== authenticatedPeer : this.lookup.requiresEncryptedPeer?.(frame.from)) { socket.destroy(); return }
           firstFrame = false
           socket.setTimeout(0)
           screenFrames = this.lookup.openScreen?.(socket, frame) ?? null
@@ -302,8 +323,21 @@ export class TransferServer extends EventEmitter {
           if (socketTransfers.has(frame.transferId) && !busy) this.emit('served', frame.transferId)
           return
         }
+        if (frame.type === 'msg-store') {
+          if (!authenticatedPeer || frame.envelope.from !== authenticatedPeer) { socket.destroy(); return }
+          try {
+            const result = this.lookup.receiveStoredText?.(frame.envelope, authenticatedPeer) ?? 'rejected'
+            if (result === 'stored') {
+              send({ type: 'msg-stored', ackFor: frame.envelope.id })
+            } else send({ type: 'err', reason: result })
+          } catch {
+            send({ type: 'err', reason: 'storage-failed' })
+          }
+          return
+        }
         if (frame.type === 'msg') {
-          const ok = this.lookup.receiveMessage?.(frame.envelope, socket.remoteAddress ?? '') ?? false
+          if (authenticatedPeer ? frame.envelope.from !== authenticatedPeer : this.lookup.requiresEncryptedPeer?.(frame.envelope.from)) { socket.destroy(); return }
+          const ok = this.lookup.receiveMessage?.(frame.envelope, socket.remoteAddress ?? '', authenticatedPeer) ?? false
           if (ok) send({ type: 'msg-ack', ackFor: frame.envelope.id })
           else send({ type: 'err', reason: 'bad-msg' })
           return
@@ -313,7 +347,8 @@ export class TransferServer extends EventEmitter {
           return
         }
         const pull = frame as PullFrame
-        const file = this.lookup.resolve(pull.transferId, pull.fileId)
+        if (authenticatedPeer && pull.from !== authenticatedPeer) { socket.destroy(); return }
+        const file = this.lookup.resolve(pull.transferId, pull.fileId, authenticatedPeer)
         if (!file) {
           send({ type: 'err', reason: 'not-found' })
           return
@@ -329,7 +364,7 @@ export class TransferServer extends EventEmitter {
         const job = this.enqueueStreamStart(socket, () => {
           stopWaitHeartbeat()
           socket.setTimeout(this.limits.idleTimeoutMs)
-          const currentFile = this.lookup.resolve(pull.transferId, pull.fileId)
+          const currentFile = this.lookup.resolve(pull.transferId, pull.fileId, authenticatedPeer)
           if (!currentFile || offset > currentFile.size) {
             send({ type: 'err', reason: currentFile ? 'bad-offset' : 'not-found' })
             busy = false

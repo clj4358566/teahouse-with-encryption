@@ -2,7 +2,7 @@ import { parseSystemMessage, screenRecordText } from '../../i18n/messages'
 import { formatTemplate } from '../../i18n'
 import { parseScreenRecord, type ScreenRecord } from '../../shared/remote-view'
 import type DatabaseT from 'better-sqlite3'
-import type { FileRefView, MessageView, PkRefView } from '../../shared/ipc'
+import type { FileRefView, GroupDeliveryState, MessageView, PkRefView } from '../../shared/ipc'
 import { parsePkRef } from '../../shared/pk'
 import { toFtsTokens } from './fts'
 
@@ -18,6 +18,7 @@ export interface MsgRow {
   seq: number
   status: string
   reply_to?: string | null
+  group_delivery?: string | null
 }
 
 export interface NewMessage {
@@ -33,10 +34,12 @@ export interface NewMessage {
   status: 'sending' | 'sent' | 'queued' | 'failed' | 'canceled' | 'recalled'
   /** 引用的源消息元数据（senderName + text），仅群聊文本消息可携带；存入 reply_to JSON */
   replyTo?: string
+  groupRecipients?: string[]
 }
 
 /** 行 → 渲染层视图（chat 与 files 服务共用） */
 export function msgRowToView(row: MsgRow): MessageView {
+  const groupDelivery = row.group_delivery && row.status !== 'recalled' ? summarizeDelivery(row.group_delivery) : undefined
   return {
     id: row.id,
     convId: row.conv_id,
@@ -46,8 +49,17 @@ export function msgRowToView(row: MsgRow): MessageView {
     ts: row.ts,
     seq: row.seq,
     status: row.status as MessageView['status'],
-    replyTo: row.reply_to || undefined
+    replyTo: row.reply_to || undefined,
+    ...(groupDelivery ? { groupDelivery } : {})
   }
+}
+
+function summarizeDelivery(json: string): MessageView['groupDelivery'] {
+  const states = Object.values(JSON.parse(json) as Record<string, GroupDeliveryState>)
+  const received = states.filter((state) => state === 'sent').length
+  return { total: states.length, sent: states.filter((state) => state === 'stored').length,
+    ...(received ? { received } : {}),
+    queued: states.filter((state) => state === 'queued').length, failed: states.filter((state) => state === 'failed').length }
 }
 
 export function messagePreview(row: Pick<MsgRow, 'kind' | 'content' | 'file_ref'>): Pick<MessageView, 'kind' | 'text' | 'fileRef' | 'pkRef' | 'systemRef' | 'screenRef'> {
@@ -98,13 +110,15 @@ export class MsgRepo {
   private readonly deleteByConvStmt: DatabaseT.Statement
   private readonly getStmt: DatabaseT.Statement
   private readonly resetSendingStmt: DatabaseT.Statement
+  private readonly updateGroupDeliveryStmt: DatabaseT.Statement
+  private readonly recoverGroupDeliveryStmt: DatabaseT.Statement
   private readonly screenUpdateStmt: DatabaseT.Statement
   private readonly unfinishedScreensStmt: DatabaseT.Statement
 
   constructor(db: DatabaseT.Database) {
     this.insertStmt = db.prepare(`
-      INSERT OR IGNORE INTO messages (id, conv_id, sender_id, is_mine, kind, content, file_ref, ts, seq, status, reply_to)
-      VALUES (@id, @convId, @senderId, @isMine, @kind, @content, @fileRef, @ts, @seq, @status, @replyTo)
+      INSERT OR IGNORE INTO messages (id, conv_id, sender_id, is_mine, kind, content, file_ref, ts, seq, status, reply_to, group_delivery)
+      VALUES (@id, @convId, @senderId, @isMine, @kind, @content, @fileRef, @ts, @seq, @status, @replyTo, @groupDelivery)
     `)
     this.insertFtsStmt = db.prepare('INSERT INTO messages_fts (msg_id, text) VALUES (?, ?)')
     this.nextSeqStmt = db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM messages')
@@ -141,6 +155,18 @@ export class MsgRepo {
     this.resetSendingStmt = db.prepare(
       "UPDATE messages SET status = 'failed' WHERE status = 'sending' AND is_mine = 1"
     )
+    this.updateGroupDeliveryStmt = db.prepare('UPDATE messages SET group_delivery = ? WHERE id = ?')
+    this.recoverGroupDeliveryStmt = db.prepare(`
+      UPDATE messages SET group_delivery = (
+        SELECT json_group_object(member.key, CASE
+          WHEN EXISTS (SELECT 1 FROM send_queue WHERE msg_id = messages.id AND peer_id = member.key) THEN 'queued'
+          WHEN member.value IN ('sending', 'queued') THEN 'failed'
+          ELSE member.value END)
+        FROM json_each(messages.group_delivery) AS member
+      )
+      WHERE group_delivery IS NOT NULL AND status <> 'recalled'
+        AND EXISTS (SELECT 1 FROM json_each(group_delivery) WHERE value IN ('sending', 'queued'))
+    `)
     this.screenUpdateStmt = db.prepare("UPDATE messages SET content = ?, file_ref = ? WHERE id = ? AND kind = 'system'")
     this.unfinishedScreensStmt = db.prepare(`SELECT * FROM messages WHERE kind = 'system'
       AND CASE WHEN json_valid(file_ref) THEN json_extract(file_ref, '$.screen.phase') <> 'ended' ELSE 0 END`)
@@ -160,7 +186,8 @@ export class MsgRepo {
       ts: msg.ts,
       seq,
       status: msg.status,
-      replyTo: msg.replyTo
+      replyTo: msg.replyTo,
+      groupDelivery: msg.groupRecipients ? JSON.stringify(Object.fromEntries(msg.groupRecipients.map((id) => [id, 'sending']))) : null
     })
     if (info.changes === 0) return false
     const tokens = msg.kind === 'system' ? '' : toFtsTokens(msg.content)
@@ -192,6 +219,22 @@ export class MsgRepo {
 
   updateStatus(msgId: string, status: string): void {
     this.statusStmt.run(status, msgId)
+  }
+
+  updateGroupDelivery(msgId: string, peerId: string, status: GroupDeliveryState): MessageView | null {
+    const row = this.get(msgId)
+    if (!row?.group_delivery || row.status === 'recalled') return null
+    const delivery = JSON.parse(row.group_delivery) as Record<string, GroupDeliveryState>
+    const previous = Object.prototype.hasOwnProperty.call(delivery, peerId) ? delivery[peerId] : undefined
+    if (!previous || previous === status || previous === 'stored' || (previous === 'sent' && status !== 'stored')) return null
+    delivery[peerId] = status
+    row.group_delivery = JSON.stringify(delivery)
+    this.updateGroupDeliveryStmt.run(row.group_delivery, msgId)
+    return msgRowToView(row)
+  }
+
+  recoverGroupDelivery(): void {
+    this.recoverGroupDeliveryStmt.run()
   }
 
   updateScreen(msgId: string, record: ScreenRecord): void {

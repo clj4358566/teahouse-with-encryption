@@ -102,6 +102,33 @@ pantry/
 - GitHub Actions `release.yml`：构建 Windows 7 x64、Debian 10 / UOS 20 x64 等产物并上传；推送 `main` 后，全部平台构建与产物版本校验通过时，按 `package.json` 版本创建带注释的 `v<version>` tag 并发布 Release；远端已有该 tag 则跳过发布。推送 `v*` tag 仍会创建或更新 Release，tag 必须与包版本一致；手动触发仅在 `v*` tag 上发布。发布任务串行执行，构建不受限制且不会被取消。
 - 各平台产物仍需在对应真机 / VM 上冒烟验证（Win7 SP1 x64、Debian 10 / UOS 20）。
 
+### 发布内网更新包
+
+在仓库外的受控目录生成 Ed25519 密钥。已有发布密钥时，后续版本继续使用同一密钥对。
+
+```sh
+umask 077
+cd /secure
+openssl genpkey -algorithm Ed25519 -out publisher-private.pem
+openssl pkey -in publisher-private.pem -pubout -out publisher-public.pem
+openssl pkey -pubin -in publisher-public.pem -outform DER | openssl base64 -A
+```
+
+GitHub Actions 分别使用仓库变量和 Secret 存放公钥与私钥。
+
+- 仓库变量 `PANTRY_UPDATE_PUBLIC_KEY` 使用上一步输出的单行 Base64 公钥。构建时将此值写入客户端。
+- Actions Secret `PANTRY_UPDATE_SIGNING_KEY` 使用私钥 PEM 的完整内容，保留头尾和换行。私钥只注入发布任务的签名步骤，不写入仓库、构建产物或日志。
+
+各平台打包并校验版本后，发布任务检查公私钥是否匹配，为 Windows NSIS x64 / ia32 和 Linux deb x64 / arm64 生成 `<安装包文件名>.manifest.json`，并随安装包发布到 GitHub Release。缺少密钥、密钥不匹配或任一安装包缺失时，签名步骤会中止发布。首个启用内网签名更新的客户端需通过可信渠道部署。
+
+手动发布时，可以在签名环境使用发布版本对应的源码和私钥运行同一签名工具。
+
+```sh
+node scripts/sign-lan-update.mjs /secure/publisher-private.pem release/Teahouse-0.65.1-linux-amd64.deb
+```
+
+把安装包与生成的 `<安装包文件名>.manifest.json` 一同复制到同版本更新源的用户数据目录 `data/updates/`，然后重启更新源。接收端把验证通过的安装包和清单保存到 `data/updates/verified/`，由用户手动安装。
+
 ## 常见问题
 
 **macOS 上 `npm install` 报 `Electron failed to install correctly`**：解压环节对 zip 内符号链接处理失败（常见于较新的 npm / Node）。处理：进入 `node_modules/electron`，用系统 `ditto -xk ~/Library/Caches/electron/<哈希目录>/electron-v22.3.27-darwin-arm64.zip dist/` 手动解压，再执行 `printf "Electron.app/Contents/MacOS/Electron" > path.txt`（**必须用 printf，路径不能带换行**）。

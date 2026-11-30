@@ -229,6 +229,22 @@ export function fitSharePage(entries: ShareEntry[], offset: number): ShareEntry[
   return page
 }
 
+/** 缩小当前页，保留原快照、偏移和总数。首项也放不下时交给 TCP，保证翻页能前进。 */
+export function fitShareReplyForUdp(
+  reply: Extract<SharePayload, { op: 'list-ok' }>,
+  fits: (page: Extract<SharePayload, { op: 'list-ok' }>) => boolean
+): Extract<SharePayload, { op: 'list-ok' }> {
+  if (reply.entries.length <= 1 || fits(reply)) return reply
+  let low = 0
+  let high = reply.entries.length - 1
+  while (low < high) {
+    const size = Math.floor((low + high + 1) / 2)
+    if (fits({ ...reply, entries: reply.entries.slice(0, size) })) low = size
+    else high = size - 1
+  }
+  return low > 0 ? { ...reply, entries: reply.entries.slice(0, low) } : reply
+}
+
 interface ListSnapshot {
   peerId: string
   path: string

@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
+import { createHash, generateKeyPairSync, sign } from 'node:crypto'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -14,7 +15,8 @@ import {
   type Envelope,
   type FileCtlOffer,
   type FileCtlPayload,
-  type GroupMeta
+  type GroupMeta,
+  type UpdateManifest
 } from '../../shared/protocol'
 import type { ConversationView, MessageView, TransferView } from '../../shared/ipc'
 import type { Messenger } from '../net/messenger'
@@ -25,6 +27,17 @@ import type { MsgRepo, MsgRow, NewMessage } from '../store/msg-repo'
 import type { TransferRepo, TransferRow } from '../store/transfer-repo'
 import { FilesService, type FilesDeps } from './files'
 import { makeEnvelope } from '../net/codec'
+import { findLocalUpdatePackages, updateManifestBytes, UpdateRequestGate } from './updater'
+
+const updatePublisher = generateKeyPairSync('ed25519')
+const updateRelease = { version: '0.28.0', platform: 'linux', arch: 'x64' } as const
+const updateFileName = 'Teahouse-0.28.0-linux-amd64.deb'
+
+function signedUpdate(body: string): UpdateManifest {
+  const manifest = { ...updateRelease, fileName: updateFileName, size: Buffer.byteLength(body),
+    sha256: createHash('sha256').update(body).digest('hex') }
+  return { ...manifest, signature: sign(null, Buffer.from(updateManifestBytes(manifest)), updatePublisher.privateKey).toString('base64') }
+}
 
 const tmpDirs: string[] = []
 const reliabilityServices: FilesService[] = []
@@ -410,7 +423,7 @@ describe('issue #48 传输结果与监听失败', () => {
       expect(await service.offerPaths('node-bob', [dir])).toBeNull()
       expect(await service.offerSharePut('node-bob', [path])).toBe(false)
       expect(await service.offerSharePaths('node-bob', [path])).toBe(false)
-      expect(await service.offerUpdatePackage('node-bob', path)).toBe(false)
+      expect(await service.offerUpdatePackage('node-bob', { path, manifest: signedUpdate('hello') })).toBe(false)
       expect(await service.requestDirect('anything')).toBe(false)
       expect(messenger.sent).toEqual([])
       expect(transferRepo.rows.size).toBe(0)
@@ -617,6 +630,59 @@ describe('issue #48 传输结果与监听失败', () => {
       ? { status: 'failed', failureReason: 'write-error' } : { status: 'done', deliveryConfirmed: true })
     expect(receiver.service.transferView(transferId)?.savedPath).toContain('_CON.txt')
   })
+
+  it.each([false, true])('更新包经真实回环拉取，替换文件内容=%s 时只发布通过发布者哈希的包', async (tampered) => {
+    const sender = setup()
+    await sender.service.start()
+    const path = join(sender.dir, updateFileName)
+    const body = 'signed package'
+    const manifest = signedUpdate(body)
+    writeFileSync(path, body)
+    const gate = new UpdateRequestGate(updatePublisher.publicKey)
+    gate.begin({ ...updateRelease, nodeId: 'node-self' })
+    const updateDir = mkdtempSync(join(tmpdir(), 'teahouse-update-recv-'))
+    tmpDirs.push(updateDir)
+    const receiver = setup(undefined, {
+      selfId: 'node-bob',
+      registry: new FakeRegistry(['node-self'], [CAPS.transferAck], sender.service.availability().port) as unknown as PeerRegistry,
+      getUpdateDir: () => updateDir,
+      authorizeUpdateOffer: (...args) => gate.consume(...args)
+    })
+    vi.spyOn(sender.messenger, 'sendReliable').mockImplementation(async (_id, env) => {
+      // 发送端的传输层会为实际发出的字节生成完整性摘要，接收端仍须独立核对发布者摘要。
+      if (tampered && env.payload.op === 'offer') writeFileSync(path, 'forged package')
+      queueMicrotask(() => receiver.messenger.emit('incoming', env))
+      return true
+    })
+    const receiveControl = receiver.messenger.sendReliable.bind(receiver.messenger)
+    vi.spyOn(receiver.messenger, 'sendReliable').mockImplementation(async (id, env) => {
+      await receiveControl(id, env)
+      queueMicrotask(() => sender.messenger.emit('incoming', env))
+      return true
+    })
+
+    expect(await sender.service.offerUpdatePackage('node-bob', { path, manifest })).toBe(true)
+    const transferId = sender.transferRepo.list()[0].transfer_id
+    await waitFor(() => ['done', 'failed'].includes(receiver.transferRepo.get(transferId)?.status ?? ''))
+    await waitFor(() => readdirSync(join(updateDir, 'verified')).every((name) => !name.startsWith('.')))
+    const row = receiver.transferRepo.get(transferId)!
+    const packages = [...findLocalUpdatePackages({ ...updateRelease, dirs: [updateDir], publicKey: updatePublisher.publicKey })]
+    expect(receiver.msgRepo.rows.size).toBe(0)
+    expect(receiver.messenger.sent.find(({ env }) => env.payload.op === 'result')?.env.payload).toEqual(
+      tampered ? { op: 'result', transferId, status: 'failed', reason: 'hash-mismatch' }
+        : { op: 'result', transferId, status: 'delivered' }
+    )
+    if (tampered) {
+      expect(row.status).toBe('failed')
+      expect(JSON.parse(row.files)).not.toHaveProperty('savedPath')
+      expect(readdirSync(join(updateDir, 'verified'))).toEqual([])
+      expect(packages).toEqual([])
+    } else {
+      expect(row.status).toBe('done')
+      expect(packages).toEqual([{ path: JSON.parse(row.files).savedPath, manifest }])
+      expect(readFileSync(packages[0].path, 'utf8')).toBe(body)
+    }
+  })
 })
 
 describe('FilesService 群聊媒体', () => {
@@ -659,7 +725,9 @@ describe('FilesService 群聊媒体', () => {
       getUpdateDir: () => dir
     })
 
-    await expect(svc.offerUpdatePackage('node-bob', pkgPath)).resolves.toBe(true)
+    const manifest = signedUpdate('deb')
+    await expect(svc.offerUpdatePackage('node-bob', { path: pkgPath, manifest: signedUpdate('bad') })).resolves.toBe(false)
+    await expect(svc.offerUpdatePackage('node-bob', { path: pkgPath, manifest })).resolves.toBe(true)
 
     expect(msgRepo.rows.size).toBe(0)
     expect(convRepo.bumped).toHaveLength(0)
@@ -681,7 +749,8 @@ describe('FilesService 群聊媒体', () => {
         payload: {
           op: 'offer',
           rootName: 'Teahouse-0.28.0-linux-amd64.deb',
-          purpose: 'update'
+          purpose: 'update',
+          updateManifest: manifest
         }
       }
     })
@@ -701,13 +770,15 @@ describe('FilesService 群聊媒体', () => {
     const msgRepo = new FakeMsgRepo()
     const transferRepo = new FakeTransferRepo()
     const convRepo = new FakeConvRepo()
+    const gate = new UpdateRequestGate(updatePublisher.publicKey)
+    gate.begin({ ...updateRelease, nodeId: 'node-bob' })
     createFilesService(dir, {
       messenger: messenger as unknown as Messenger,
       convRepo: convRepo as unknown as ConvRepo,
       msgRepo: msgRepo as unknown as MsgRepo,
       transferRepo: transferRepo as unknown as TransferRepo,
       getUpdateDir: () => updateDir,
-      authorizeUpdateOffer: () => true
+      authorizeUpdateOffer: (...args) => gate.consume(...args)
     })
 
     messenger.emit(
@@ -721,7 +792,8 @@ describe('FilesService 群聊媒体', () => {
         totalSize: 1024,
         fileCount: 1,
         rootName: 'Teahouse-0.28.0-linux-amd64.deb',
-        purpose: 'update'
+        purpose: 'update',
+        updateManifest: signedUpdate('x'.repeat(1024))
       })
     )
     await waitTick()
@@ -734,16 +806,19 @@ describe('FilesService 群聊媒体', () => {
     expect(row?.status).toBe('failed')
     expect(JSON.parse(row!.files)).toMatchObject({
       name: 'Teahouse-0.28.0-linux-amd64.deb',
-      purpose: 'update',
-      savedPath: join(updateDir, 'Teahouse-0.28.0-linux-amd64.deb')
+      purpose: 'update'
     })
+    expect(JSON.parse(row!.files)).not.toHaveProperty('savedPath')
+    expect(readdirSync(join(updateDir, 'verified'))).toEqual([])
     expect(messenger.sent[0]).toMatchObject({
       peerId: 'node-bob',
       env: { payload: { op: 'accept', transferId: 't-update' } }
     })
   })
 
-  it('未经用户请求授权的更新包 offer 直接拒绝且不入库', async () => {
+  it.each([
+    [false, true], [false, false], [true, false]
+  ])('有请求=%s、有签名=%s 时，缺任一条件即拒绝更新 offer 且不入库', async (requested, signed) => {
     const dir = mkdtempSync(join(tmpdir(), 'pantry-files-service-'))
     const updateDir = mkdtempSync(join(tmpdir(), 'pantry-update-service-'))
     tmpDirs.push(dir, updateDir)
@@ -751,12 +826,14 @@ describe('FilesService 群聊媒体', () => {
     const messenger = new FakeMessenger()
     const msgRepo = new FakeMsgRepo()
     const transferRepo = new FakeTransferRepo()
+    const gate = new UpdateRequestGate(updatePublisher.publicKey)
+    if (requested) gate.begin({ ...updateRelease, nodeId: 'node-bob' })
     createFilesService(dir, {
       messenger: messenger as unknown as Messenger,
       msgRepo: msgRepo as unknown as MsgRepo,
       transferRepo: transferRepo as unknown as TransferRepo,
       getUpdateDir: () => updateDir,
-      authorizeUpdateOffer: () => false
+      authorizeUpdateOffer: (...args) => gate.consume(...args)
     })
 
     messenger.emit(
@@ -770,7 +847,8 @@ describe('FilesService 群聊媒体', () => {
         totalSize: 1024,
         fileCount: 1,
         rootName: 'Teahouse-0.28.0-linux-amd64.deb',
-        purpose: 'update'
+        purpose: 'update',
+        ...(signed ? { updateManifest: signedUpdate('x'.repeat(1024)) } : {})
       })
     )
     await waitTick()

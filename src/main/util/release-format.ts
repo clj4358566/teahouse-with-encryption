@@ -25,9 +25,8 @@ export function detectReleaseFormat({ platform, isPackaged, env }: FormatProbe):
 }
 
 /**
- * 本期（决议 #166 第一阶段）可作为局域网更新源的形态：Windows 安装版（nsis，安装时
- * 自留安装器）与 Linux deb（运行态 dpkg-deb 自重打包）。绿色版（portable / AppImage）
- * 机制上同样适用、mac 暂缓，故本期不声明 upd1。
+ * 局域网更新源目前支持 Windows NSIS 安装版与 Linux deb。
+ * 调用方须另行检查本机是否已有发布者签名的安装包。
  */
 export function canServeUpdates(probe: FormatProbe): boolean {
   const fmt = detectReleaseFormat(probe)

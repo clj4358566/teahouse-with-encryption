@@ -1,12 +1,18 @@
 import type { RemoteInfo } from 'node:dgram'
+import { randomBytes } from 'node:crypto'
+import { createConnection, isIPv4, type Socket } from 'node:net'
 import { isDeepStrictEqual } from 'node:util'
 import {
   DISCOVERY_PROBE_CAP,
+  DEFAULT_TCP_PORT,
   GOSSIP_FANOUT,
+  LEGACY_PROFILE_VERSION_LIMIT,
   MSG_TYPES,
   PEERS_PER_PACKET,
   TIMINGS,
+  profileReleaseVersion,
   type Envelope,
+  type DiscoveryTcpFrame,
   type PeersPayload,
   type PeerSummary,
   type PresencePayload,
@@ -15,6 +21,7 @@ import {
   type Timings
 } from '../../shared/protocol'
 import { makeEnvelope } from './codec'
+import { encodeFrame, FrameReader } from './frame'
 import type { PeerClock } from './peer-clock'
 import type { UdpChannel } from './udp'
 import type { PeerRegistry } from './peer-registry'
@@ -30,6 +37,7 @@ export interface DiscoveryOptions {
   profile: Profile
   /** 跨网段/本机联调的手动节点（protocol §6.3 第一板斧） */
   manualPeers?: ManualPeer[]
+  getManualPeers?: () => ManualPeer[]
   /** 测试注入：缩短时序 */
   timings?: Partial<Timings>
   /** 时钟偏移矫正（决议 #65）：收到实时发现报文时观测各节点与本机的时钟差 */
@@ -69,7 +77,10 @@ export class Discovery {
   private readonly udp: UdpChannel
   private readonly registry: PeerRegistry
   private readonly profile: Profile
-  private readonly manualPeers: ManualPeer[]
+  private readonly manualPeers: () => ManualPeer[]
+  private readonly tcpFallback: boolean
+  private readonly manualProbes = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly tcpProbes = new Set<Socket>()
   private readonly t: Timings
   private readonly peerClock?: PeerClock
 
@@ -96,7 +107,8 @@ export class Discovery {
     this.udp = opts.udp
     this.registry = opts.registry
     this.profile = opts.profile
-    this.manualPeers = opts.manualPeers ?? []
+    this.manualPeers = opts.getManualPeers ?? (() => opts.manualPeers ?? [])
+    this.tcpFallback = Boolean(opts.getManualPeers)
     this.t = { ...TIMINGS, ...opts.timings }
     this.peerClock = opts.peerClock
     this.udp.on('envelope', (env: Envelope, known: boolean, rinfo: RemoteInfo) => {
@@ -118,9 +130,7 @@ export class Discovery {
   start(): void {
     this.stopped = false
     this.udp.broadcast(this.envEntry())
-    for (const peer of this.manualPeers) {
-      this.udp.send(this.envEntry(), peer.host, peer.port)
-    }
+    for (const peer of this.manualPeers()) this.probeManual(peer.host, peer.port)
 
     this.presenceTimer = setInterval(() => this.sendPresence(), this.t.presenceInterval)
     this.sweepTimer = setInterval(() => this.registry.sweep(this.t.offlineAfter), this.t.sweepInterval)
@@ -161,6 +171,10 @@ export class Discovery {
     this.gossipSends.clear()
     for (const timer of this.cacheTimers) clearTimeout(timer)
     this.cacheTimers.clear()
+    for (const timer of this.manualProbes.values()) clearTimeout(timer)
+    this.manualProbes.clear()
+    for (const socket of this.tcpProbes) socket.destroy()
+    this.tcpProbes.clear()
     for (const id of this.profileRequests.keys()) this.clearProfileRequest(id)
     this.lastProfileProbe.clear()
     this.lastDirectedReply.clear()
@@ -180,6 +194,53 @@ export class Discovery {
   probe(host: string, port: number): void {
     if (this.stopped) return
     this.udp.send(this.envEntry(), host, port)
+  }
+
+  /** 只给显式保存的节点兜底，广播和网段扫描仍只使用 UDP。 */
+  probeManual(host: string, port: number): void {
+    this.probe(host, port)
+    if (this.stopped || !this.tcpFallback || !isIPv4(host)) return
+    const key = `${host}:${port}`
+    if (this.manualProbes.has(key)) return
+    const timer = setTimeout(() => {
+      this.manualProbes.delete(key)
+      if (!this.manualPeers().some((peer) => peer.host === host && peer.port === port)) return
+      const known = this.registry.values().find((peer) => peer.ip === host && peer.udpPort === port)
+      this.probeTcp(host, known?.profile.tcpPort ?? DEFAULT_TCP_PORT)
+    }, this.t.legacyProbeTimeout / 2)
+    timer.unref?.()
+    this.manualProbes.set(key, timer)
+  }
+
+  private probeTcp(host: string, port: number): void {
+    if (this.stopped || this.tcpProbes.size >= 8) return
+    const nonce = randomBytes(16).toString('base64')
+    const socket = createConnection({ host, port })
+    this.tcpProbes.add(socket)
+    const deadline = setTimeout(() => socket.destroy(), 3000)
+    deadline.unref?.()
+    const reader = new FrameReader((frame) => {
+      if (frame.type === 'discover-ok' && frame.nonce === nonce && frame.profile.tcpPort === port &&
+        !this.stopped && frame.profile.nodeId !== this.selfId) {
+        this.registry.touch(frame.profile.nodeId, host, frame.udpPort, frame.profile)
+      }
+      socket.destroy()
+    }, () => socket.destroy(), () => socket.destroy())
+    socket.once('connect', () => socket.write(encodeFrame({ type: 'discover', nonce,
+      profile: this.wireProfile(), udpPort: this.udp.port })))
+    socket.on('data', (chunk) => reader.feed(chunk))
+    socket.on('error', () => socket.destroy())
+    socket.once('close', () => {
+      clearTimeout(deadline)
+      this.tcpProbes.delete(socket)
+    })
+  }
+
+  acceptTcpDiscovery(frame: DiscoveryTcpFrame, address: string): DiscoveryTcpFrame | null {
+    const host = address.replace(/^::ffff:/, '')
+    if (this.stopped || !isIPv4(host) || frame.profile.nodeId === this.selfId) return null
+    if (!this.registry.touch(frame.profile.nodeId, host, frame.udpPort, frame.profile)) return null
+    return { type: 'discover-ok', nonce: frame.nonce, profile: this.wireProfile(), udpPort: this.udp.port }
   }
 
   /** 周期 gossip（§6.3 兜底）：向随机 GOSSIP_FANOUT 个在线节点交换摘要 */
@@ -228,7 +289,7 @@ export class Discovery {
   /** 资料变更广播（向导/设置保存后）：同网段即时刷新；跨网段靠 presence 的 rev 失配兜底 */
   announceProfile(): void {
     const env = makeEnvelope<ProfilePayload>(MSG_TYPES.profile, this.selfId, {
-      profile: this.profile
+      profile: this.wireProfile()
     })
     this.udp.broadcast(env)
     for (const record of this.registry.values()) {
@@ -236,11 +297,33 @@ export class Discovery {
     }
   }
 
+  /** 换网或唤醒后刷新已知节点，不扫描整个网段。 */
+  refreshAfterNetworkChange(): void {
+    if (this.stopped) return
+    this.udp.broadcast(this.envEntry())
+    for (const timer of this.cacheTimers) clearTimeout(timer)
+    this.cacheTimers.clear()
+    const now = Date.now()
+    const known = this.registry.values().filter((peer) => peer.online || now - peer.lastSeen < this.t.peerCacheProbeTtl)
+    known.forEach((peer, index) => {
+      const timer = setTimeout(() => {
+        this.cacheTimers.delete(timer)
+        this.probeNode(peer.profile.nodeId)
+      }, index * 50)
+      this.cacheTimers.add(timer)
+      timer.unref?.()
+    })
+  }
+
   /** 探活已知节点；未知节点返回 false */
   probeNode(nodeId: string): boolean {
     if (this.stopped) return false
     const record = this.registry.get(nodeId)
     if (!record) return false
+    if (this.tcpFallback && this.manualPeers().some((peer) => peer.host === record.ip && peer.port === record.udpPort)) {
+      this.probeManual(record.ip, record.udpPort)
+      return true
+    }
     this.requestProfile(nodeId, record.ip, record.udpPort, true)
     return true
   }
@@ -337,10 +420,20 @@ export class Discovery {
   }
 
   private envEntry(): Envelope<ProfilePayload> {
-    return makeEnvelope<ProfilePayload>(MSG_TYPES.entry, this.selfId, { profile: this.profile })
+    return makeEnvelope<ProfilePayload>(MSG_TYPES.entry, this.selfId, { profile: this.wireProfile() })
+  }
+
+  private wireProfile(): Profile {
+    const version = profileReleaseVersion(this.profile)
+    if (version.length <= LEGACY_PROFILE_VERSION_LIMIT) return this.profile
+    const core = /^\d+\.\d+\.\d+/.exec(version)?.[0] ?? ''
+    return { ...this.profile, ver: core.length <= LEGACY_PROFILE_VERSION_LIMIT ? core : '', releaseVer: version }
   }
 
   private sendPresence(): void {
+    if (this.tcpFallback) {
+      for (const peer of this.manualPeers()) this.probeManual(peer.host, peer.port)
+    }
     this.presenceSeq += 1
     const payload: PresencePayload = { seq: this.presenceSeq, profileRev: this.profile.profileRev }
     const env = makeEnvelope(MSG_TYPES.presence, this.selfId, payload)
@@ -365,6 +458,12 @@ export class Discovery {
           request.ip === rinfo.address && request.port === rinfo.port
         const record = this.registry.touch(env.from, rinfo.address, rinfo.port, profile, env.ts, confirmed)
         if (!record) break
+        if (env.type === MSG_TYPES.alive) {
+          const key = `${rinfo.address}:${rinfo.port}`
+          const timer = this.manualProbes.get(key)
+          if (timer) clearTimeout(timer)
+          this.manualProbes.delete(key)
+        }
         this.peerClock?.observe(env.from, env.ts, Date.now())
         if (confirmed || (request && request.ip === rinfo.address && request.port === rinfo.port &&
           !profile.caps.includes(DISCOVERY_PROBE_CAP) && env.type === MSG_TYPES.alive)) {
@@ -416,7 +515,7 @@ export class Discovery {
       if (now - (this.lastDirectedReply.get(nodeId) ?? -Infinity) < this.t.directedReplyInterval) return
       this.lastDirectedReply.set(nodeId, now)
       this.udp.send(makeEnvelope<ProfilePayload>(MSG_TYPES.alive, this.selfId, {
-        profile: this.profile, probeId
+        profile: this.wireProfile(), probeId
       }), rinfo.address, rinfo.port)
       return
     }
@@ -435,7 +534,7 @@ export class Discovery {
       this.pendingReplies.delete(nodeId)
       this.lastAliveAt.set(nodeId, Date.now())
       const alive = makeEnvelope<ProfilePayload>(MSG_TYPES.alive, this.selfId, {
-        profile: this.profile
+        profile: this.wireProfile()
       })
       this.udp.send(alive, rinfo.address, rinfo.port)
     }, delay)

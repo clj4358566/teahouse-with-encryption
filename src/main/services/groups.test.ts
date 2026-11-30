@@ -148,6 +148,21 @@ function service(opts: {
 }
 
 describe('GroupsService 群管理权限', () => {
+  it('认证群文本在资料同步且双方都是当前成员后才允许入库', () => {
+    const groupRepo = new FakeGroupRepo()
+    const messenger = new FakeMessenger()
+    const groups = service({ selfIp: '127.0.0.1', groupRepo, messenger })
+    const message = makeEnvelope<MsgPayload>(MSG_TYPES.msg, 'alice', {
+      kind: 'group-text', groupId: 'test', groupRev: 2, text: '待同步'
+    })
+    expect(groups.authorizeAuthenticatedText(message)).toBe('group-state-pending')
+    expect(messenger.sent[0].env.payload).toEqual({ op: 'need', groupId: 'test' })
+    groupRepo.save(groupMeta({ groupId: 'test', ownerId: 'alice', members: ['alice', 'node-self'], rev: 2 }))
+    expect(groups.authorizeAuthenticatedText(message)).toBe('allowed')
+    groupRepo.save(groupMeta({ groupId: 'test', ownerId: 'node-self', members: ['node-self'], rev: 3 }))
+    expect(groups.authorizeAuthenticatedText(message)).toBe('not-member')
+  })
+
   it('同一同步批次内合并会话列表事件', async () => {
     const groups = service({ selfIp: '10.0.0.1' })
     const events: ConversationView[][] = []

@@ -55,8 +55,14 @@ export interface TcpE2eContext {
 
 interface IdentityFile {
   nodeId: string
-  secret: string
+  secret?: string
+  protectedSecret?: string
   public: string
+}
+
+export interface IdentityProtection {
+  encryptString(plaintext: string): Buffer
+  decryptString(ciphertext: Buffer): string
 }
 
 export function isRawEncPubB64(value: unknown): value is string {
@@ -79,23 +85,28 @@ export function generateEncIdentity(nodeId: string): EncIdentity {
   return fromKeyPair(nodeId, pair.privateKey, pair.publicKey)
 }
 
-export function loadEncIdentity(dir: string, nodeId: string): { identity: EncIdentity; created: boolean } {
+export function loadEncIdentity(dir: string, nodeId: string, protection?: IdentityProtection): { identity: EncIdentity; created: boolean } {
   const path = join(dir, IDENTITY_FILE)
   if (existsSync(path)) {
-    try {
-      const raw = JSON.parse(readFileSync(path, 'utf8')) as IdentityFile
-      if (raw && raw.nodeId === nodeId && isRawEncPubB64(raw.public) && typeof raw.secret === 'string') {
-        const sk = Buffer.from(raw.secret, 'base64')
-        if (sk.length === 32) {
-          return { identity: fromRaw(nodeId, sk, Buffer.from(raw.public, 'base64')), created: false }
-        }
-      }
-    } catch {
-      // 损坏或与当前 nodeId 不匹配时重新生成
+    const raw = JSON.parse(readFileSync(path, 'utf8')) as IdentityFile
+    if (raw?.nodeId === nodeId && isRawEncPubB64(raw.public)) {
+      const wrapped = raw.protectedSecret
+      if (wrapped !== undefined && (!protection || typeof wrapped !== 'string')) throw new Error('protected-identity-unavailable')
+      const secret = wrapped !== undefined ? protection!.decryptString(Buffer.from(wrapped, 'base64')) : raw.secret
+      if (typeof secret !== 'string' || Buffer.from(secret, 'base64').length !== 32) throw new Error('invalid-identity-secret')
+      const identity = fromRaw(nodeId, Buffer.from(secret, 'base64'), Buffer.from(raw.public, 'base64'))
+      if (protection && wrapped === undefined) writeEncIdentity(path, identity, protection)
+      return { identity, created: false }
+    }
+    if (raw?.protectedSecret !== undefined) {
+      if (!protection) throw new Error('protected-identity-unavailable')
+      if (raw.nodeId === nodeId) throw new Error('invalid-protected-identity')
+      // 数据目录换身份时，仅在确认仍能使用系统密钥后才替换旧文件。
+      protection.decryptString(Buffer.from(raw.protectedSecret, 'base64'))
     }
   }
   const identity = generateEncIdentity(nodeId)
-  writeEncIdentity(path, identity)
+  writeEncIdentity(path, identity, protection)
   return { identity, created: true }
 }
 
@@ -463,12 +474,13 @@ function fromRaw(nodeId: string, secret: Buffer, pub: Buffer): EncIdentity {
   }
 }
 
-function writeEncIdentity(path: string, identity: EncIdentity): void {
+function writeEncIdentity(path: string, identity: EncIdentity, protection?: IdentityProtection): void {
   mkdirSync(dirname(path), { recursive: true })
   const tmp = `${path}.tmp`
+  const secret = rawPrivateKey(identity.privateKey).toString('base64')
   const data: IdentityFile = {
     nodeId: identity.nodeId,
-    secret: rawPrivateKey(identity.privateKey).toString('base64'),
+    ...(protection ? { protectedSecret: protection.encryptString(secret).toString('base64') } : { secret }),
     public: identity.publicB64
   }
   writeFileSync(tmp, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 })

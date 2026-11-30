@@ -76,9 +76,8 @@ export class ChatService extends EventEmitter {
     super()
 
     deps.messenger.on('incoming', (env: Envelope) => this.onIncoming(env))
-    deps.messenger.on('status', (msgId: string, status: 'sent') => {
-      // 补发成功（queued → sent）
-      this.applyStatus(msgId, status)
+    deps.messenger.on('status', (msgId: string, status: 'sent' | 'stored' | 'failed') => {
+      if (!this.deps.msgRepo.get(msgId)?.conv_id.startsWith('group:')) this.applyStatus(msgId, status)
     })
 
     const reset = deps.msgRepo.resetStaleSending()
@@ -307,12 +306,12 @@ export class ChatService extends EventEmitter {
     const groupId = row.conv_id.startsWith('group:') ? row.conv_id.slice(6) : ''
     const meta = groupId ? this.deps.groupRepo?.get(groupId) : null
     if (!meta || !meta.members.includes(this.deps.selfId)) return false
-    const recipients = meta.members.filter((member) => member !== this.deps.selfId)
+    const original = row.group_delivery ? Object.keys(JSON.parse(row.group_delivery) as object) : meta.members
+    const recipients = [...new Set([...original, ...this.deps.messenger.queuedRecipients(row.id)])]
+      .filter((member) => member !== this.deps.selfId)
     this.deps.messenger.dropQueuedMessage(row.id, recipients)
     this.applyRecall(row, env.id, 'recall.self', env.ts, false)
-    for (const member of meta.members) {
-      if (member !== this.deps.selfId) void this.deps.messenger.sendUserMessage(member, env)
-    }
+    for (const member of recipients) void this.deps.messenger.sendUserMessage(member, env)
     return true
   }
 

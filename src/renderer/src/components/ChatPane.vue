@@ -87,6 +87,15 @@ function cancelAttachments(): void { attachments.clear(); markClipboardPasteHand
 const screenState = ref<ScreenState | null>(null)
 const screenAvailability = ref<ScreenAvailability | null>(null)
 const screenFeedback = ref('')
+const groupSendFeedback = ref<Array<{ name: string; reason: 'key-changed' | 'unsupported' | 'missing-key' | 'authentication-required' }>>([])
+function openSettingsForVerification(): void { void window.pantry.openSettings('network') }
+
+async function loadGroupSendFeedback(): Promise<void> {
+  const conv = chatStore.activeConv
+  if (conv?.type !== 'group') return
+  const blocked = await window.pantry.getGroupEncryptionBlocks(conv.peerId)
+  if (chatStore.activeConvId === conv.id) groupSendFeedback.value = blocked
+}
 const screenConfirmation = ref<{ nodeId: string; name: string; ip: string } | null>(null)
 const screenRequestBusy = ref(false)
 let stopScreenState: (() => void) | undefined
@@ -324,6 +333,25 @@ const peerName = computed(() => {
 })
 const peerIp = computed(() => peer.value?.ip ?? '')
 const peerOnline = computed(() => peer.value?.online ?? false)
+const conversationProtection = computed(() => {
+  if (!isGroup.value) return peer.value?.messageProtection ?? 'unknown'
+  const levels = new Set((group.value?.members ?? [])
+    .filter((id) => id !== chatStore.selfId)
+    .map((id) => peersStore.byId(id)?.messageProtection ?? 'unknown'))
+  if (levels.has('blocked')) return 'blocked'
+  if (levels.size > 1) return 'mixed'
+  return [...levels][0] ?? 'unknown'
+})
+const protectionLabel = computed(() => {
+  switch (conversationProtection.value) {
+    case 'authenticated': return tr('消息：认证加密')
+    case 'encrypted': return tr('消息：兼容加密')
+    case 'plaintext': return tr('消息：明文')
+    case 'blocked': return tr('消息：安全策略阻止')
+    case 'mixed': return tr('消息：成员保护级别不同')
+    default: return tr('消息：保护级别待确认')
+  }
+})
 /** 群：成员才可发；单聊：文本随时可发（离线走补发） */
 const canSend = computed(() => (isGroup.value ? (group.value?.amMember ?? false) : true))
 const onlineGroupRecipientCount = computed(() => {
@@ -544,6 +572,7 @@ watch(
   () => chatStore.activeConv?.peerId,
   (id) => {
     screenFeedback.value = ''
+    groupSendFeedback.value = []
     showMembers.value = false
     // 文件柜面板跟着会话走：留着会直接挂到新对端身上，对方离线 / 不支持时
     // 顶部按钮已经灰掉、面板却还开着报错，状态自相矛盾（决议 #278）
@@ -1120,6 +1149,7 @@ async function submitAttachment(item: PendingAttachment, valid: () => boolean): 
 async function send(): Promise<void> {
   if (sendDisabled.value) return
   const text = draft.value.trim()
+  groupSendFeedback.value = []
   const originalDraft = draft.value
   const generation = attachments.token()
   const convId = chatStore.activeConvId
@@ -1143,11 +1173,12 @@ async function send(): Promise<void> {
       mentionIds.value = [...new Set([...mentions, ...mentionIds.value])]
       if (!replyToId.value) replyToId.value = id ?? null
     }
-    try {
-      const ok = await chatStore.send(text, mentions, id)
-      if (!ok) restore()
-      return ok
-    } catch (error) { restore(); throw error }
+    const ok = await chatStore.send(text, mentions, id).catch((error: unknown) => { restore(); throw error })
+    if (!ok) {
+      restore()
+      if (chatStore.activeConvId === convId) await loadGroupSendFeedback()
+    }
+    return ok
   } : undefined)
 }
 
@@ -1980,6 +2011,7 @@ async function onDrop(event: DragEvent): Promise<void> {
               <span class="state-word" :class="{ on: peerOnline }">{{
                 peerOnline ? tr('在线') : tr('离线')
               }}</span>
+              · <span class="message-protection" :class="conversationProtection">{{ protectionLabel }}</span>
               <template v-if="peerIp"> · {{ peerIp }}</template>
             </span>
           </span>
@@ -2050,9 +2082,12 @@ async function onDrop(event: DragEvent): Promise<void> {
         />
         <span class="title-block">
           <span class="title">{{ peerName }}</span>
+          <span v-if="group" class="group-presence" :class="{ on: onlineGroupRecipientCount > 0 }">
+            {{ tr('其他成员在线 {0} · 共 {1} 人', { 0: onlineGroupRecipientCount, 1: group.members.length }) }}
+            · <span class="message-protection" :class="conversationProtection">{{ protectionLabel }}</span>
+          </span>
         </span>
       </template>
-      <span v-if="isGroup" class="state">{{ tr('{0} 人', { 0: group?.members.length ?? 0 }) }}</span>
       <span class="head-spacer"></span>
       <button v-if="!isGroup && peer?.caps.includes(CAPS.remoteView)" class="head-btn"
         :disabled="!!screenDisabledReason" :title="screenDisabledReason || tr('查看屏幕')" :aria-label="screenDisabledReason || tr('查看屏幕')"
@@ -2072,6 +2107,16 @@ async function onDrop(event: DragEvent): Promise<void> {
       </button>
     </header>
 
+    <div v-if="groupSendFeedback.length" class="screen-status" role="status">
+      <div v-for="(block, index) in groupSendFeedback" :key="index">
+        {{ block.reason === 'key-changed' ? tr('{0} 的公钥已变更，请重新核验。', { 0: block.name }) :
+          block.reason === 'authentication-required' ? tr('{0} 的客户端不支持对端认证。', { 0: block.name }) :
+          block.reason === 'unsupported' ? tr('{0} 的客户端不支持加密。', { 0: block.name }) :
+          tr('尚未取得 {0} 的加密公钥。', { 0: block.name }) }}
+      </div>
+      <button v-if="groupSendFeedback.some((block) => block.reason === 'key-changed')" class="head-btn"
+        @click="openSettingsForVerification">{{ tr('打开设置') }}</button>
+    </div>
     <p v-if="screenFeedback" class="screen-status" role="status">{{ screenFeedback }}</p>
 
     <!-- 对方的文件柜（决议 #273）：与群信息面板同一形态，覆盖右侧一整列 -->
@@ -3325,7 +3370,12 @@ async function onDrop(event: DragEvent): Promise<void> {
   color: var(--text-3);
   min-width: 0;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
+.message-protection { color: var(--text-2); }
+.message-protection.authenticated { color: var(--online); }
+.message-protection.blocked { color: var(--danger); }
 /* 顶部在线状态融入副标题（决议 #81）：在线茶绿、离线灰，不再用孤立的「● 在线」标签 */
 .state-word {
   color: var(--text-3);
@@ -3502,12 +3552,27 @@ async function onDrop(event: DragEvent): Promise<void> {
   opacity: 0.55;
   cursor: default;
 }
-.state {
+.group-presence {
+  display: flex;
+  align-items: center;
+  gap: 5px;
   font-size: 12px;
-  color: var(--text-3);
+  color: var(--text-2);
+  white-space: nowrap;
 }
-.state.on {
+.group-presence::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border-radius: 50%;
+  background: var(--offline);
+}
+.group-presence.on {
   color: var(--online);
+}
+.group-presence.on::before {
+  background: var(--online);
 }
 .body-wrap {
   display: flex;

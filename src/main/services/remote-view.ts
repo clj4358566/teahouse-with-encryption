@@ -20,6 +20,7 @@ export interface RemoteViewDeps {
   sample: (sessionId: string, seq: number) => Promise<Uint8Array>
   display: (sessionId: string, seq: number, bytes: Uint8Array, width: number, height: number) => Promise<void>
   tcpE2e?: (peerId: string) => { identity: EncIdentity; peerId: string; peerPub: Buffer } | undefined
+  requireEncryption?: () => boolean
 }
 
 /** 单节点只持有一个会话；UI、协议和采集均由本服务的状态授权。 */
@@ -52,6 +53,7 @@ export class RemoteViewService extends EventEmitter {
     if (focusOnly) return { ok: false, reason: 'unsupported' }
     const peer = this.deps.peer(peerId)
     if (!peer?.online) return { ok: false, reason: 'offline' }
+    if (this.deps.requireEncryption?.() && !this.deps.tcpE2e?.(peerId)) return { ok: false, reason: 'unsupported' }
     if (!this.deps.available().view || !peer.caps.includes(CAPS.remoteView) || !peer.caps.includes(CAPS.remoteShare)) return { ok: false, reason: 'unsupported' }
     if (!this.allow(this.outgoingRate, peerId)) return { ok: false, reason: 'rate-limited' }
     const sessionId = randomUUID()
@@ -99,10 +101,12 @@ export class RemoteViewService extends EventEmitter {
     }
     if (payload.op !== 'accept' || current.role !== 'viewer' || current.phase !== 'requesting') return
     if (!this.deps.available().view || !this.peerValid()) { this.stop(sessionId, 'disconnected'); return }
+    const e2e = this.deps.tcpE2e?.(peerId)
+    if (this.deps.requireEncryption?.() && !e2e) { this.stop(sessionId, 'disconnected'); return }
     this.phase('connecting', SCREEN_CONNECT_TIMEOUT_MS)
     this.receiver = new ScreenReceiver({
       host: peer.ip, port: this.tcpPort, selfId: this.deps.selfId, sessionId, token: payload.token,
-      e2e: this.deps.tcpE2e?.(peerId),
+      e2e,
       display: (seq, bytes, width, height) => this.deps.display(sessionId, seq, bytes, width, height),
       onReady: () => { if (this.matches(sessionId)) this.phase('active') },
       onTarget: fps => {

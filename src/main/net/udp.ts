@@ -3,7 +3,7 @@ import { networkInterfaces } from 'node:os'
 import { EventEmitter } from 'node:events'
 import { UDP_MAX_PAYLOAD, type Envelope } from '../../shared/protocol'
 import { decode, encode } from './codec'
-import type { EncDecryptor } from './e2e'
+import { ENCRYPTED_TYPES, type EncDecryptor } from './e2e'
 
 export interface UdpChannelOptions {
   port: number
@@ -15,6 +15,8 @@ export interface UdpChannelOptions {
   rate?: { perSecond: number; burst: number }
   /** 入站 enc 信封解密；未提供时加密包按 bad-enc 丢弃 */
   decrypt?: EncDecryptor
+  requireEncryption?: () => boolean
+  requiresEncryptedPeer?: (peerId: string) => boolean
 }
 
 interface Bucket {
@@ -122,6 +124,11 @@ export class UdpChannel extends EventEmitter {
     const result = decode(buf, this.opts.decrypt)
     if (!result.ok) {
       this.emit('drop', result.reason, rinfo)
+      return
+    }
+    if (!result.encrypted && ENCRYPTED_TYPES.has(result.env.type) &&
+        (this.opts.requireEncryption?.() || this.opts.requiresEncryptedPeer?.(result.env.from))) {
+      this.emit('drop', 'encryption-required', rinfo)
       return
     }
     this.emit('envelope', result.env, result.known, rinfo)

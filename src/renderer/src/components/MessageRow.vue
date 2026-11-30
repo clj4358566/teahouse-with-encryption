@@ -197,11 +197,19 @@ const replyMeta = computed((): ReplyMeta => {
         <span class="reply-quote-sender" v-if="replyMeta.senderName">{{ replyMeta.senderName }}：</span>
         <span class="reply-quote-text">{{ replyMeta.text }}</span>
       </div>
-      <span v-if="props.msg.isMine && props.msg.status === 'sent' &&
-        !['system', 'file', 'image', 'sticker'].includes(props.msg.kind)" class="delivery-state">{{ tr('已送达') }}</span>
+      <span v-if="props.msg.isMine && props.msg.groupDelivery" class="delivery-state">
+        {{ tr('已送达 {0}/{1}', { 0: props.msg.groupDelivery.sent, 1: props.msg.groupDelivery.total }) }}
+        <template v-if="props.msg.groupDelivery.received"> · {{ tr('已接收 {0}', { 0: props.msg.groupDelivery.received }) }}</template>
+        <template v-if="props.msg.groupDelivery.queued"> · {{ tr('待补发 {0}', { 0: props.msg.groupDelivery.queued }) }}</template>
+        <template v-if="props.msg.groupDelivery.failed"> · {{ tr('失败 {0}', { 0: props.msg.groupDelivery.failed }) }}</template>
+      </span>
+      <span v-else-if="props.msg.isMine && !props.msg.convId.startsWith('group:') && props.msg.kind === 'text' &&
+        (props.msg.status === 'sent' || props.msg.status === 'stored')" class="delivery-state">
+        {{ props.msg.status === 'stored' ? tr('已送达') : tr('已接收') }}
+      </span>
     </span>
     <!-- 附件的 offer ACK 仅表示已通知；完成结果由 FileCard / ImageBubble 展示。 -->
-    <span v-if="props.msg.isMine && props.msg.kind !== 'system' && props.msg.status !== 'sent'" class="status">
+    <span v-if="props.msg.isMine && props.msg.kind !== 'system' && props.msg.status !== 'sent' && props.msg.status !== 'stored'" class="status">
       <PantryIcon v-if="props.msg.status === 'sending'" class="spin" name="loader" :size="13" />
       <PantryIcon
         v-else-if="props.msg.status === 'canceled'"

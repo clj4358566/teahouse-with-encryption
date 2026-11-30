@@ -9,6 +9,7 @@ interface Options {
   onlineCount: () => number
   udpPort: number
   onUpdated: () => void
+  enabled?: () => boolean
   timings?: Partial<Timings>
 }
 
@@ -29,6 +30,7 @@ export class RangeScanScheduler {
   }
 
   private remote(cidr: string): boolean {
+    if (this.opts.enabled?.() === false) return false
     const config = this.opts.getState()?.config
     return !!config?.scanRanges.includes(cidr) && config.scanRangeSources[cidr]?.source === 'remote'
   }

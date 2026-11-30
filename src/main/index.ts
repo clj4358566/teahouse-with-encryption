@@ -13,7 +13,9 @@ import {
   ipcMain,
   nativeImage,
   Notification,
+  powerMonitor,
   protocol,
+  safeStorage,
   screen,
   shell,
   systemPreferences,
@@ -31,7 +33,7 @@ import {
   writeFileSync
 } from 'node:fs'
 import { copyFile, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { basename, extname, join, resolve } from 'node:path'
 import {
   DEFAULT_CAPTURE_SHORTCUT,
@@ -90,7 +92,9 @@ import {
   SHARE_REQ_TIMEOUT,
   isAvatarPresetValue,
   isShareMode,
+  profileReleaseVersion,
   type Envelope,
+  type MsgPayload,
   type SharePayload,
   type Platform,
   type RuntimeArch,
@@ -102,9 +106,11 @@ import { avatarHashFromUrl } from '../shared/avatar-url'
 import { inspectImageMetadata } from '../shared/image-metadata'
 import { DEFAULT_IMAGE_EXTENSION, IMAGE_FILE_EXTENSIONS } from '../shared/media'
 import {
+  addLocalScanRanges,
   addSharedScanRanges,
   loadAppState,
   saveAppSettings,
+  saveVerifiedPeerFingerprint,
   importScanRanges,
   saveProfile,
   saveProfileCaps,
@@ -147,6 +153,7 @@ import { PeersRepo } from './store/peers-repo'
 import { ShareGrantsRepo } from './store/share-grants-repo'
 import {
   evaluateShareRoot,
+  fitShareReplyForUdp,
   ShareDownloadGate,
   shareDownloadDirName,
   ShareService
@@ -179,8 +186,9 @@ import { isWindows7 } from './util/windows-version'
 import { RemoteViewWindows } from './windows/remote-view-window'
 import type { ScreenPayload } from '../shared/protocol'
 import { applyWindowZoom } from './util/window-zoom'
+import { pinnedUpdatePublicKey } from './util/update-public-key'
 import {
-  findLocalUpdatePackage,
+  findLocalUpdatePackages,
   pickUpdateSource,
   shouldServeUpdateRequest,
   UpdateRequestGate
@@ -281,7 +289,8 @@ if (!gotLock) {
   const imageOcrCache = new ImageOcrResultCache()
   const rendererPathGrants = new PathGrantStore()
   const stickerImportPathGrants = new PathGrantStore()
-  const updateRequestGate = new UpdateRequestGate()
+  const updatePublicKey = pinnedUpdatePublicKey()
+  const updateRequestGate = new UpdateRequestGate(updatePublicKey)
   const shareDownloadGate = new ShareDownloadGate()
   /** 本机发出的 list / get 在等应答（决议 #275）：reqId → 决议函数，超时由发起方自行清理 */
   const sharePending = new Map<string, (payload: SharePayload | null) => void>()
@@ -312,6 +321,22 @@ if (!gotLock) {
   let appState: AppState | null = null
   let encIdentity: EncIdentity | null = null
   let rangeSync: RangeSync | null = null
+  let lastLocalAddresses: string | undefined
+  let localRangeTimer: ReturnType<typeof setInterval> | null = null
+  let encryptionRequired = false
+  let peerAuthenticationRequired = false
+  const requireEncryption = (): boolean => encryptionRequired
+  const fingerprint = (key: Buffer): string => createHash('sha256').update(key).digest('hex')
+  const verifiedFingerprint = (peerId: string): string | undefined => {
+    const entries = appState?.config.verifiedPeerFingerprints
+    return entries && Object.prototype.hasOwnProperty.call(entries, peerId) ? entries[peerId] : undefined
+  }
+  const peerKeyAllowed = (peerId: string): boolean => {
+    const verified = verifiedFingerprint(peerId)
+    if (!verified) return true
+    const key = peerEncPub(registry?.get(peerId)?.profile)
+    return !!key && fingerprint(key) === verified
+  }
   const remoteView = new RemoteViewWindows(() => mainWindow, () => {
     if (!appState || !remoteView.service) return
     const caps = [...appState.profile.caps.filter(cap => cap !== CAPS.remoteView && cap !== CAPS.remoteShare), ...remoteView.capabilities()]
@@ -830,7 +855,7 @@ if (!gotLock) {
       ip: record.ip,
       online: record.online,
       lastSeen: record.lastSeen,
-      ver: record.profile.ver,
+      ver: profileReleaseVersion(record.profile),
       caps: Array.isArray(record.profile.caps) ? record.profile.caps : []
     }
   }
@@ -842,12 +867,14 @@ if (!gotLock) {
   }
 
   function peerViews(): PeerView[] {
-    return registry ? registry.list().map(toPeerView) : []
+    return registry ? registry.list().map((record) => ({
+      ...toPeerView(record), messageProtection: messenger?.messageProtection(record.profile.nodeId)
+    })) : []
   }
 
   /** 局域网自更新（决议 #166）：在线节点里同平台、更高版本、可作源的最佳更新来源，无则 null。 */
   function currentUpdateSource(): ReturnType<typeof pickUpdateSource> {
-    if (!appState || !registry) return null
+    if (!appState || !registry || !updatePublicKey) return null
     const self = { version: appState.profile.ver, platform: appState.profile.platform }
     const candidates = registry.values().map((r) => ({
       profile: r.profile,
@@ -911,12 +938,13 @@ if (!gotLock) {
     return 'x64'
   }
 
-  function updatePackagePath(version: string, platform: Platform, arch = currentRuntimeArch()): string | null {
-    return findLocalUpdatePackage({
+  function localUpdatePackages(version: string, platform: Platform, arch = currentRuntimeArch()) {
+    return findLocalUpdatePackages({
       dirs: [updatesDir(), join(app.getAppPath(), 'release')],
       version,
       platform,
-      arch
+      arch,
+      publicKey: updatePublicKey
     })
   }
 
@@ -930,10 +958,10 @@ if (!gotLock) {
     ) {
       return false
     }
-    return updatePackagePath(app.getVersion(), currentProtocolPlatform()) !== null
+    return !localUpdatePackages(app.getVersion(), currentProtocolPlatform()).next().done
   }
 
-  function handleUpdateRequest(env: Envelope<UpdateReqPayload>): void {
+  async function handleUpdateRequest(env: Envelope<UpdateReqPayload>): Promise<void> {
     if (!appState || !files || !registry) return
     const peer = registry.get(env.from)
     if (
@@ -945,25 +973,23 @@ if (!gotLock) {
     ) {
       return
     }
-    const packagePath = updatePackagePath(
-      appState.profile.ver,
-      appState.profile.platform,
-      env.payload.arch ?? currentRuntimeArch()
-    )
-    if (!packagePath) return
-    void files.offerUpdatePackage(env.from, packagePath)
+    const arch = env.payload.arch ?? currentRuntimeArch()
+    for (const pkg of localUpdatePackages(appState.profile.ver, appState.profile.platform, arch)) {
+      if (await files.offerUpdatePackage(env.from, pkg)) return
+    }
   }
 
   /**
    * 共享文件柜控制面（§8.2）：应答对端的 list / get，并把 list-ok / deny 交回本机等待中的请求。
    * 权限、路径、限流全部由 ShareService 判定，这里只做转发与超时收口。
    */
-  function handleShareCtl(env: Envelope<SharePayload>): void {
+  function handleShareCtl(env: Envelope<SharePayload>, viaTcp = false): void {
     const payload = env.payload
     if (payload.op === 'list-ok' || payload.op === 'deny') {
-      const settle = sharePending.get(payload.reqId)
+      const key = `${env.from}:${payload.reqId}`
+      const settle = sharePending.get(key)
       if (settle) {
-        sharePending.delete(payload.reqId)
+        sharePending.delete(key)
         settle(payload)
       }
       return
@@ -971,7 +997,14 @@ if (!gotLock) {
     if (!share || !messenger) return
     if (payload.op === 'list') {
       const reply = share.handleList(env.from, payload)
-      void messenger.sendReliable(env.from, makeEnvelope(MSG_TYPES.share, selfNodeId(), reply))
+      const response = makeEnvelope(MSG_TYPES.share, selfNodeId(), reply)
+      if (!viaTcp && reply.op === 'list-ok') {
+        const transport = messenger
+        response.payload = fitShareReplyForUdp(reply, (page) =>
+          transport.fitsUdpEnvelope(env.from, { ...response, payload: page })
+        )
+      }
+      void messenger.sendReliable(env.from, response, undefined, { tcpFirst: viaTcp })
       return
     }
     if (payload.op === 'get') {
@@ -983,7 +1016,7 @@ if (!gotLock) {
             op: 'deny',
             reqId: payload.reqId,
             reason: result.reason
-          } satisfies SharePayload)
+          } satisfies SharePayload), undefined, { tcpFirst: viaTcp }
         )
         return
       }
@@ -998,9 +1031,10 @@ if (!gotLock) {
     const reqId = shareGetReq.get(peerId)
     if (!reqId) return
     shareGetReq.delete(peerId)
-    const settle = sharePending.get(reqId)
+    const key = `${peerId}:${reqId}`
+    const settle = sharePending.get(key)
     if (!settle) return
-    sharePending.delete(reqId)
+    sharePending.delete(key)
     settle(null)
   }
 
@@ -1015,21 +1049,21 @@ if (!gotLock) {
     payload: SharePayload
   ): Promise<SharePayload | null> {
     if (!messenger) return null
+    const key = `${peerId}:${payload.reqId}`
     const waiter = new Promise<SharePayload | null>((resolve) => {
-      sharePending.set(payload.reqId, resolve)
-      setTimeout(() => {
-        if (sharePending.delete(payload.reqId)) resolve(null)
-      }, SHARE_REQ_TIMEOUT).unref?.()
+      sharePending.set(key, resolve)
     })
-    const sent = await messenger.sendReliable(
-      peerId,
-      makeEnvelope(MSG_TYPES.share, selfNodeId(), payload)
-    )
-    if (!sent) {
-      sharePending.delete(payload.reqId)
-      return null
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const sent = await messenger.sendReliable(peerId, makeEnvelope(MSG_TYPES.share, selfNodeId(), payload))
+      if (!sent && sharePending.has(key)) return null
+      const settle = sharePending.get(key)
+      if (settle) timer = setTimeout(() => settle(null), SHARE_REQ_TIMEOUT).unref?.()
+      return await waiter
+    } finally {
+      if (timer) clearTimeout(timer)
+      sharePending.delete(key)
     }
-    return waiter
   }
 
   function scanRangeItems(): SettingsView['scanRangeItems'] {
@@ -1053,7 +1087,7 @@ if (!gotLock) {
 
   function sharedScanRanges(): ScanRangeSummary[] {
     const c = appState?.config
-    if (!c) return []
+    if (!c?.shareScanRanges) return []
     const ignored = c.ignoredScanRanges ?? {}
     const sources = c.scanRangeSources ?? {}
     const now = Date.now()
@@ -1061,11 +1095,28 @@ if (!gotLock) {
     const ranges: ScanRangeSummary[] = []
     for (const raw of c.scanRanges) {
       const cidr = normalizeCidr(raw)
-      if (!cidr || ignored[cidr] || seen.has(cidr)) continue
+      if (!cidr || ignored[cidr] || sources[cidr]?.localOnly || seen.has(cidr)) continue
       seen.add(cidr)
       ranges.push({ cidr, addedAt: sources[cidr]?.addedAt ?? now })
     }
     return ranges
+  }
+
+  function syncLocalScanRanges(resumed = false): void {
+    try {
+      const interfaces = networkInterfaces()
+      const addresses = Object.values(interfaces).flatMap((entries) =>
+        (entries ?? []).filter((entry) => !entry.internal && entry.family === 'IPv4')
+          .map((entry) => entry.cidr || entry.address)
+      ).sort().join(',')
+      if (resumed || (lastLocalAddresses !== undefined && lastLocalAddresses !== addresses)) discovery?.refreshAfterNetworkChange()
+      lastLocalAddresses = addresses
+      if (!appState?.config.autoAddLocalScanRanges || !addLocalScanRanges(appState, interfaces)) return
+    } catch (err) {
+      console.error('[net] 保存本机扫描网段失败：', err instanceof Error ? err.name : 'Error')
+      return
+    }
+    broadcastSettings()
   }
 
   function collectGlobalScanHosts(): { hosts: string[]; rangeCount: number } {
@@ -1143,7 +1194,7 @@ if (!gotLock) {
 
   function acceptSharedScanRanges(fromNodeId: string, ranges: ScanRangeSummary[]): void {
     const state = appState
-    if (!state) return
+    if (!state?.config.shareScanRanges) return
     const sourceName = resolvePeerDisplayName(fromNodeId) || tr('同事')
     const accepted = addSharedScanRanges(state, ranges, {
       nodeId: fromNodeId,
@@ -1159,7 +1210,7 @@ if (!gotLock) {
     const state = appState
     if (!state) return
     // 手动节点 = 环境变量（联调用）∪ 设置持久化（F-DISC-2 第一板斧）
-    const allManual: ManualPeer[] = [
+    const allManual = (): ManualPeer[] => [
       ...manualPeers,
       ...state.config.manualPeers.map((item) => {
         const [host, port] = item.split(':')
@@ -1168,13 +1219,15 @@ if (!gotLock) {
     ]
     const udp = new UdpChannel({
       port: udpPort,
+      requireEncryption,
+      requiresEncryptedPeer: (peerId) => Boolean(verifiedFingerprint(peerId)),
       ...(process.env['PANTRY_SMOKE'] ? { bindAddress: '127.0.0.1', broadcastTargets: [] } : {}),
       ...(encIdentity ? { decrypt: makeEnvelopeDecryptor(encIdentity) } : {})
     })
     registry = new PeerRegistry(state.nodeId)
     // 时钟偏移矫正（决议 #65）：发现层观测各节点时钟差，chat/groups 显示时矫正到本机钟
     const peerClock = new PeerClock()
-    discovery = new Discovery({ udp, registry, profile: state.profile, manualPeers: allManual, peerClock })
+    discovery = new Discovery({ udp, registry, profile: state.profile, getManualPeers: allManual, peerClock })
     rangeSync = new RangeSync({
       udp,
       registry,
@@ -1212,15 +1265,23 @@ if (!gotLock) {
         selfId: state.nodeId,
         queue: new QueueRepo(db),
         dedup: new DedupRepo(db),
+        requireEncryption,
+        requirePeerAuthentication: () => peerAuthenticationRequired,
+        peerKeyAllowed,
         ...(encIdentity ? { e2e: encIdentity } : {})
       })
-      messenger.on('incoming', (env: Envelope, source?: { address: string }) => {
-        if (env.type === MSG_TYPES.update) handleUpdateRequest(env as Envelope<UpdateReqPayload>)
-        else if (env.type === MSG_TYPES.share) handleShareCtl(env as Envelope<SharePayload>)
-        else if (env.type === MSG_TYPES.screen && source) remoteView.service?.receive(env.from, source.address, env.payload as ScreenPayload)
+      messenger.on('incoming', (env: Envelope, source?: { address?: string; transport?: 'tcp' }) => {
+        if (env.type === MSG_TYPES.update) {
+          void handleUpdateRequest(env as Envelope<UpdateReqPayload>).catch((err) => {
+            console.warn('[update] 更新包发送失败：', err)
+          })
+        }
+        else if (env.type === MSG_TYPES.share) handleShareCtl(env as Envelope<SharePayload>, source?.transport === 'tcp')
+        else if (env.type === MSG_TYPES.screen && source?.address) remoteView.service?.receive(env.from, source.address, env.payload as ScreenPayload)
       })
       remoteView.attach({
         selfId: state.nodeId,
+        requireEncryption,
         peer: id => {
           const peer = registry?.get(id)
           return peer ? { ip: peer.ip, tcpPort: peer.profile.tcpPort, online: peer.online,
@@ -1232,7 +1293,7 @@ if (!gotLock) {
           return messenger!.sendReliable(id, env, signal)
         },
         tcpE2e: (peerId) => {
-          if (!encIdentity) return undefined
+          if (!encIdentity || !messenger?.canSendEncryptedContent(peerId)) return undefined
           const pub = peerEncPub(registry?.get(peerId)?.profile)
           if (!pub) return undefined
           return { identity: encIdentity, peerId, peerPub: pub }
@@ -1240,6 +1301,7 @@ if (!gotLock) {
       })
       const chatMessages = new MsgRepo(db)
       chatMessages.interruptScreenRecords()
+      chatMessages.recoverGroupDelivery()
       chat = new ChatService({
         selfId: state.nodeId,
         convRepo: new ConvRepo(db),
@@ -1290,6 +1352,7 @@ if (!gotLock) {
       chat.on('convs', onConvs)
       onConvs(chat.listConversations())
       registry.on('enc-key-changed', (nodeId: string) => {
+        queueMicrotask(() => broadcastSettings())
         const name = resolvePeerDisplayName(nodeId) || registry?.get(nodeId)?.profile.nick || nodeId
         console.warn(`[e2e] 对端 ${nodeId}（${name}）加密公钥已变更`)
         chat?.noteEncKeyChanged(nodeId, name)
@@ -1297,6 +1360,7 @@ if (!gotLock) {
 
       files = new FilesService({
         diagnostic: diagnostics.record,
+        receiveDiscovery: (frame, host) => discovery?.acceptTcpDiscovery(frame, host) ?? null,
         openScreen: (socket, frame) => remoteView.service?.open(socket, frame) ?? null,
         selfId: state.nodeId,
         messenger,
@@ -1312,8 +1376,8 @@ if (!gotLock) {
         getImagesDir: imagesDir,
         validateReceivedImage: async (path) => Boolean(await imagePreview.inspectInlinePath(path)),
         getUpdateDir: updatesDir,
-        authorizeUpdateOffer: (peerId, name, totalSize) =>
-          updateRequestGate.consume(peerId, name, totalSize),
+        authorizeUpdateOffer: (peerId, name, totalSize, manifest) =>
+          updateRequestGate.consume(peerId, name, totalSize, manifest),
         authorizeShareUpload: (peerId, totalSize) =>
           share?.handlePut(peerId, totalSize, resolvePeerDisplayName(peerId) || peerId) ?? null,
         authorizeShareDownload: (peerId) => {
@@ -1323,6 +1387,25 @@ if (!gotLock) {
           return dir
         },
         allowDirectFileSend: () => appState?.config.allowDirectFileSend !== false,
+        requireEncryption,
+        peerKeyAllowed: (id) => messenger?.canSendEncryptedContent(id) === true,
+        requiresEncryptedPeer: (id) => Boolean(verifiedFingerprint(id)),
+        receiveStoredText: (env) => {
+          const payload = env.payload as MsgPayload
+          if (payload.kind !== 'text' && payload.kind !== 'group-text') return 'rejected'
+          const convId = payload.kind === 'group-text' ? `group:${payload.groupId}` : `single:${env.from}`
+          const matches = (row: ReturnType<MsgRepo['get']>): boolean =>
+            !!row && row.is_mine === 0 && row.sender_id === env.from && row.conv_id === convId &&
+            row.kind === 'text' && (row.status === 'recalled' || row.content === payload.text)
+          const existing = chatMessages.get(env.id)
+          if (existing) return matches(existing) ? 'stored' : 'rejected'
+          if (payload.kind === 'group-text') {
+            const authorization = groups?.authorizeAuthenticatedText(env as Envelope<MsgPayload>) ?? 'group-state-pending'
+            if (authorization !== 'allowed') return authorization
+          }
+          messenger!.emit('incoming', env)
+          return matches(chatMessages.get(env.id)) ? 'stored' : 'storage-failed'
+        },
         peerDisplayName: resolvePeerDisplayName,
         ...(encIdentity ? { e2e: encIdentity } : {})
       })
@@ -1342,12 +1425,21 @@ if (!gotLock) {
         console.error('[files] TCP 端口监听失败，已禁止发送附件，文字消息仍可用：', err)
       }
 
+      const updateDelivery = (msgId: string, peerId: string, status: import('../shared/ipc').GroupDeliveryState): void => {
+        if (!db) return
+        const message = chatMessages.updateGroupDelivery(msgId, peerId, status)
+        if (message) mainWindow?.webContents.send(IpcEvents.msgUpdated, message)
+      }
+      messenger.on('status', (id: string, status: 'sent' | 'stored' | 'failed', peerId: string) => updateDelivery(id, peerId, status))
+      messenger.on('queue-expired', (id: string, peerId: string) => updateDelivery(id, peerId, 'failed'))
       groups = new GroupsService({
         selfId: state.nodeId,
         messenger,
         convRepo: new ConvRepo(db),
         msgRepo: new MsgRepo(db),
         groupRepo,
+        updateDelivery,
+        canSendContent: (id) => messenger!.canSendEncryptedContent(id),
         getSelfIp: currentLocalIpv4,
         peerClock,
         isOnline: (nodeId) => registry?.get(nodeId)?.online === true,
@@ -1429,7 +1521,7 @@ if (!gotLock) {
       rangeSync?.start()
       rangeScanner = new RangeScanScheduler({
         discovery, getState: () => appState, onlineCount: () => registry?.onlineCount() ?? 0,
-        udpPort, onUpdated: broadcastSettings
+        udpPort, onUpdated: broadcastSettings, enabled: () => appState?.config.shareScanRanges === true
       })
       rangeScanner.start()
       netState.ok = true
@@ -1892,6 +1984,19 @@ if (!gotLock) {
       manualPeers: c?.manualPeers ?? [],
       scanRanges: c?.scanRanges ?? [],
       scanRangeItems: scanRangeItems(),
+      autoAddLocalScanRanges: c?.autoAddLocalScanRanges !== false,
+      shareScanRanges: c?.shareScanRanges === true,
+      requireEncryption: c?.requireEncryption === true,
+      requirePeerAuthentication: c?.requirePeerAuthentication === true,
+      ownEncryptionFingerprint: encIdentity ? fingerprint(Buffer.from(encIdentity.publicB64, 'base64')) : '',
+      peerEncryptionKeys: (registry?.values() ?? []).flatMap(({ profile }) => {
+        const remembered = verifiedFingerprint(profile.nodeId)
+        const key = peerEncPub(profile)
+        if (!key && !remembered) return []
+        const current = key ? fingerprint(key) : ''
+        return [{ nodeId: profile.nodeId, name: resolvePeerDisplayName(profile.nodeId) || profile.nick,
+          fingerprint: current, verified: remembered === current, changed: Boolean(remembered && remembered !== current) }]
+      }),
       udpPort: c?.udpPort ?? udpPort,
       tcpPort: c?.tcpPort ?? tcpPort,
       hideOnCapture: c?.hideOnCapture !== false,
@@ -1905,7 +2010,7 @@ if (!gotLock) {
       fileCabinet: {
         root: c?.fileCabinet?.root ?? '',
         mode: c?.fileCabinet?.mode ?? 'off',
-        grantCount: share?.listGrants().length ?? 0
+        grantCount: db ? (share?.listGrants().length ?? 0) : 0
       },
       sound,
       sendKey: c?.sendKey === 'ctrlEnter' ? 'ctrlEnter' : 'enter',
@@ -1933,6 +2038,15 @@ if (!gotLock) {
   }
 
   ipcMain.handle(IpcChannels.settingsGet, (): SettingsView => settingsView())
+  ipcMain.handle(IpcChannels.settingsVerifyPeer, (_event, nodeId: unknown, expected: unknown): SettingsView | null => {
+    if (!appState || typeof nodeId !== 'string' || typeof expected !== 'string' || !/^[0-9a-f]{64}$/.test(expected)) return null
+    const key = peerEncPub(registry?.get(nodeId)?.profile)
+    if (!key || fingerprint(key) !== expected) return null
+    saveVerifiedPeerFingerprint(appState, nodeId, expected)
+    broadcastEvent(IpcEvents.peersUpdated, peerViews())
+    void messenger?.flushQueue(nodeId).catch(() => undefined)
+    return broadcastSettings()
+  })
 
   ipcMain.handle(IpcChannels.settingsSaveProfile, async (_event, submit: unknown): Promise<SettingsView> => {
     if (appState && isValidSubmit(submit)) {
@@ -2553,6 +2667,10 @@ if (!gotLock) {
       const p = patch as Record<string, unknown>
       const clean: AppSettingsPatch = {}
       const previousScanRanges = new Set(appState.config.scanRanges)
+      if (typeof p.autoAddLocalScanRanges === 'boolean') clean.autoAddLocalScanRanges = p.autoAddLocalScanRanges
+      if (typeof p.shareScanRanges === 'boolean') clean.shareScanRanges = p.shareScanRanges
+      if (typeof p.requireEncryption === 'boolean') clean.requireEncryption = p.requireEncryption
+      if (typeof p.requirePeerAuthentication === 'boolean') clean.requirePeerAuthentication = p.requirePeerAuthentication
       if (typeof p.notifications === 'boolean') clean.notifications = p.notifications
       if (Array.isArray(p.manualPeers)) {
         clean.manualPeers = p.manualPeers
@@ -2598,6 +2716,8 @@ if (!gotLock) {
       if (showHideShortcut !== null) clean.showHideShortcut = showHideShortcut
       if (clean.language !== undefined && !await setLanguage(clean.language)) delete clean.language
       saveAppSettings(appState, clean)
+      if (clean.shareScanRanges !== undefined) rangeScanner?.sync()
+      if (clean.shareScanRanges) rangeSync?.scheduleShareSoon()
       if (clean.language !== undefined) {
         refreshTrayLanguage(tray, mainWindow)
         syncSettingsWindowLanguage()
@@ -2643,7 +2763,7 @@ if (!gotLock) {
         manualPeers: [...appState.config.manualPeers, normalized].slice(0, 100)
       })
     }
-    discovery?.probe(host, port) // 立即探测，秒回 alive 即上列表
+    discovery?.probeManual(host, port)
     return true
   })
 
@@ -2668,9 +2788,9 @@ if (!gotLock) {
     broadcastEvent(IpcEvents.peersUpdated, peerViews())
   })
 
-  ipcMain.handle(IpcChannels.uiOpenSettings, () => {
+  ipcMain.handle(IpcChannels.uiOpenSettings, (_event, section: unknown) => {
     const { fontScale, theme } = settingsView()
-    openSettingsWindow(mainWindow, fontScale, theme)
+    openSettingsWindow(mainWindow, fontScale, theme, section === 'network')
   })
 
   // 文件柜（决议 #283，形态改为主窗页签见 #284）：把主窗切到文件柜页签，
@@ -2908,6 +3028,20 @@ if (!gotLock) {
 
   ipcMain.handle(IpcChannels.groupList, () => groups?.list() ?? [])
 
+  ipcMain.handle(IpcChannels.groupEncryptionBlocks, (_event, groupId: unknown) => {
+    if (typeof groupId !== 'string' || groupId.length > 64) return []
+    const group = groups?.get(groupId)
+    if (!group?.amMember || !messenger) return []
+    return group.members.flatMap((id) => {
+      if (id === appState?.nodeId || messenger!.canSendEncryptedContent(id)) return []
+      const profile = registry?.get(id)?.profile
+      const reason = !peerKeyAllowed(id) ? 'key-changed' :
+        peerAuthenticationRequired && profile && !profile.caps.includes(CAPS.authenticatedText) ? 'authentication-required' :
+        profile && !profile.caps.includes(CAPS.e2e) ? 'unsupported' : 'missing-key'
+      return [{ name: resolvePeerDisplayName(id) || profile?.nick || tr('未知节点'), reason }]
+    })
+  })
+
   ipcMain.handle(IpcChannels.groupSend, (_event, groupId: unknown, text: unknown, mentions: unknown, replyTo: unknown) => {
     if (typeof groupId !== 'string' || groupId.length > 64) return null
     if (typeof text !== 'string' || text.length === 0 || text.length > 4096) return null
@@ -3111,12 +3245,26 @@ if (!gotLock) {
       CAPS.avatarImages,
       CAPS.fileCabinet,
       CAPS.e2e,
+      CAPS.authenticatedText,
       ...updateCaps
     ], app.getPreferredSystemLanguages()[0] || app.getLocale())
-    const encLoaded = loadEncIdentity(app.getPath('userData'), appState.nodeId)
-    encIdentity = encLoaded.identity
-    appState.profile.encPub = encLoaded.identity.publicB64
-    if (encLoaded.created) bumpProfileRev(appState)
+    peerAuthenticationRequired = appState.config.requirePeerAuthentication
+    encryptionRequired = appState.config.requireEncryption || peerAuthenticationRequired
+    try {
+      // Electron 22 无法可靠区分 Linux 的弱默认后端与系统密钥环。
+      const systemKeyStore = app.isPackaged && (process.platform === 'darwin' || process.platform === 'win32')
+      const protection = systemKeyStore && safeStorage.isEncryptionAvailable() ? safeStorage : undefined
+      if (systemKeyStore && !protection) throw new Error('system-key-store-unavailable')
+      const encLoaded = loadEncIdentity(app.getPath('userData'), appState.nodeId, protection)
+      encIdentity = encLoaded.identity
+      appState.profile.encPub = encLoaded.identity.publicB64
+      if (encLoaded.created) bumpProfileRev(appState)
+    } catch (err) {
+      // 保留旧身份文件。密钥不可用时拒绝用户内容，避免回退到明文或生成新身份。
+      encryptionRequired = true
+      appState.profile.caps = appState.profile.caps.filter((cap) => cap !== CAPS.e2e && cap !== CAPS.authenticatedText)
+      console.error('[e2e] 无法加载本机加密身份：', err instanceof Error ? err.name : 'Error')
+    }
     await setLanguage(appState.config.language)
     udpPort = envUdpPort ?? appState.config.udpPort
     tcpPort = envTcpPort ?? appState.config.tcpPort
@@ -3211,6 +3359,12 @@ if (!gotLock) {
       }
     })
     void startNet()
+    if (!process.env['PANTRY_SMOKE']) {
+      syncLocalScanRanges()
+      powerMonitor.on('resume', refreshNetworkOnResume)
+      localRangeTimer = setInterval(syncLocalScanRanges, 5_000)
+      localRangeTimer.unref()
+    }
     registerGlobalShortcuts()
 
     // 冒烟模式：窗口能起、1.5s 后干净退出即算通过（tech-design §10 的 CI 烟测同款）
@@ -3221,6 +3375,8 @@ if (!gotLock) {
       }, 1500)
     }
   })
+
+  const refreshNetworkOnResume = (): void => syncLocalScanRanges(true)
 
   app.on('activate', () => showMainWindow()) // macOS 点 Dock 唤起
 
@@ -3236,6 +3392,10 @@ if (!gotLock) {
     remoteView.close()
     isQuitting = true
     stopTrayUnreadFlash(tray)
+    if (localRangeTimer) {
+      clearInterval(localRangeTimer)
+      powerMonitor.removeListener('resume', refreshNetworkOnResume)
+    }
     rangeSync?.stop()
     rangeSync = null
     rangeScanner?.stop()
@@ -3253,6 +3413,7 @@ if (!gotLock) {
     if (pruneTimer) clearInterval(pruneTimer)
     if (persistTimer) clearTimeout(persistTimer)
     if (avatarPruneTimer) clearTimeout(avatarPruneTimer)
+    messenger?.stop()
     void files?.stop()
     try {
       if (registry && peersRepo) peersRepo.upsertMany(registry.values()) // 离场前最后一次落库

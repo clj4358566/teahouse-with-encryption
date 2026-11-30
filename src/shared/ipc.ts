@@ -43,6 +43,7 @@ export const IpcChannels = {
   msgPk: 'msg:pk',
   msgForward: 'msg:forward',
   settingsGet: 'settings:get',
+  settingsVerifyPeer: 'settings:verify-peer',
   settingsSaveProfile: 'settings:save-profile',
   avatarPickSource: 'avatar:pick-source',
   profileSetAvatar: 'profile:set-avatar',
@@ -102,6 +103,7 @@ export const IpcChannels = {
   /** 文件柜独立窗口（决议 #283）：懒创建 / 聚焦，可带 peerId 直接定位到某位同事 */
   uiOpenCabinet: 'ui:open-cabinet',
   groupCreate: 'group:create',
+  groupEncryptionBlocks: 'group:encryption-blocks',
   groupUpdate: 'group:update',
   groupLeave: 'group:leave',
   groupGet: 'group:get',
@@ -160,6 +162,7 @@ export const IpcEvents = {
   captureFailed: 'capture:failed',
   /** 点击系统通知/托盘 → 主窗定位到会话 */
   openConv: 'ui:open-conv',
+  settingsOpenNetwork: 'ui:settings-open-network',
   /** 设置页保存后广播给所有窗口，统一主题/字体等外观 */
   settingsUpdated: 'settings:updated',
   /** 自定义头像文件到达缓存，渲染层按哈希重试图片。 */
@@ -200,6 +203,8 @@ export interface AppInfo {
   localIp: string
 }
 
+export type MessageProtection = 'authenticated' | 'encrypted' | 'plaintext' | 'blocked'
+
 /** 通讯录条目（renderer 视图模型，由主进程的 PeerRecord 投影而来） */
 export interface PeerView {
   nodeId: string
@@ -220,6 +225,7 @@ export interface PeerView {
   ver: string
   /** 对端声明的能力位；未知位渲染层忽略。 */
   caps: string[]
+  messageProtection?: MessageProtection
 }
 
 /** 局域网自更新：当前可用的更新源（决议 #166）；无更新源时主进程返回 null。 */
@@ -300,6 +306,8 @@ export type MessagePreview = Pick<MessageView, 'kind' | 'text' | 'pkRef' | 'syst
   fileRef?: Pick<FileRefView, 'name' | 'dir'>
 }
 
+export type GroupDeliveryState = 'sending' | 'sent' | 'stored' | 'queued' | 'failed'
+
 export interface MessageView {
   id: string
   convId: string
@@ -313,7 +321,8 @@ export interface MessageView {
   screenRef?: import('./remote-view').ScreenRecord
   ts: number
   seq: number
-  status: 'sending' | 'sent' | 'queued' | 'failed' | 'canceled' | 'recalled'
+  status: 'sending' | 'sent' | 'stored' | 'queued' | 'failed' | 'canceled' | 'recalled'
+  groupDelivery?: { total: number; sent: number; received?: number; queued: number; failed: number }
   /** 入站群消息是否 @ 到本机；用于本次事件的加强提醒 */
   mentioned?: boolean
   /** 本条消息引用的源消息（仅群聊文本消息携带） */
@@ -564,6 +573,12 @@ export interface SettingsView {
   manualPeers: string[]
   scanRanges: string[]
   scanRangeItems: ScanRangeItemView[]
+  autoAddLocalScanRanges: boolean
+  shareScanRanges: boolean
+  requireEncryption: boolean
+  requirePeerAuthentication: boolean
+  ownEncryptionFingerprint: string
+  peerEncryptionKeys: Array<{ nodeId: string; name: string; fingerprint: string; verified: boolean; changed: boolean }>
   udpPort: number
   tcpPort: number
   /** 截图时隐藏茶话间窗口（决议 #22） */
@@ -722,6 +737,10 @@ export interface AppSettingsPatch {
   notifications?: boolean
   manualPeers?: string[]
   scanRanges?: string[]
+  autoAddLocalScanRanges?: boolean
+  shareScanRanges?: boolean
+  requireEncryption?: boolean
+  requirePeerAuthentication?: boolean
   udpPort?: number
   tcpPort?: number
   hideOnCapture?: boolean
@@ -832,6 +851,7 @@ export interface PantryApi {
   sendPk(convId: string, game: PkGame): Promise<MessageView | null>
   forwardMessage(msgId: string, targets: ForwardTarget[]): Promise<ForwardResult>
   getSettings(): Promise<SettingsView>
+  verifyPeerFingerprint(nodeId: string, fingerprint: string): Promise<SettingsView | null>
   /** 保存资料（向导/设置）：资料有变自动广播刷新全网 */
   saveProfile(submit: ProfileSubmit): Promise<SettingsView>
   /** 选择并预校验单张本地静态头像源图；取消返回 null。 */
@@ -950,7 +970,7 @@ export interface PantryApi {
   /** 设置联系人本地备注（空串=清除） */
   setPeerRemark(nodeId: string, remark: string): Promise<void>
   /** 打开设置窗口 */
-  openSettings(): Promise<void>
+  openSettings(section?: 'network'): Promise<void>
   /** 设置窗口已应用主题并完成首次绘制 */
   settingsReady(): void
   /** 打开文件柜窗口（决议 #283）；带 peerId 时直接定位到该同事的柜子 */
@@ -973,6 +993,7 @@ export interface PantryApi {
   leaveGroup(groupId: string): Promise<void>
   getGroup(groupId: string): Promise<GroupView | null>
   listGroups(): Promise<GroupView[]>
+  getGroupEncryptionBlocks(groupId: string): Promise<Array<{ name: string; reason: 'key-changed' | 'unsupported' | 'missing-key' | 'authentication-required' }>>
   sendGroupText(groupId: string, text: string, mentions?: string[], replyTo?: string): Promise<MessageView | null>
   /** 触发截图（等价全局快捷键） */
   startCapture(): Promise<void>
@@ -1016,6 +1037,7 @@ export interface PantryApi {
   onOpenConv(listener: (convId: string) => void): () => void
   /** 设置变更后同步主窗/设置窗外观 */
   onSettingsUpdated(listener: (settings: SettingsView) => void): () => void
+  onSettingsOpenNetwork(listener: () => void): () => void
   onAvatarReady(listener: (hash: string) => void): () => void
   /** Windows / Linux 设置模态窗开关状态；主窗用来控制遮罩与交互层级 */
   onSettingsWindowState(listener: (open: boolean) => void): () => void

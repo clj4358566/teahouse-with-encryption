@@ -43,6 +43,8 @@ export interface GroupsDeps {
   resolveDisplayName?: (nodeId: string) => string
   /** 在线即时能力（PK）：群 PK 只发给当前在线成员 */
   isOnline?: (nodeId: string) => boolean
+  updateDelivery?: (msgId: string, peerId: string, status: import('../../shared/ipc').GroupDeliveryState) => void
+  canSendContent?: (nodeId: string) => boolean
 }
 
 export class GroupsService extends EventEmitter {
@@ -235,11 +237,13 @@ export class GroupsService extends EventEmitter {
     const trimmed = text.trim()
     if (!meta || !meta.members.includes(this.deps.selfId) || !trimmed) return null
     if (Buffer.byteLength(trimmed, 'utf8') > TEXT_TCP_LIMIT) return null
+    if (meta.members.some((id) => id !== this.deps.selfId && this.deps.canSendContent?.(id) === false)) return null
     // @所有人（决议 #318）是保留值，不参与成员合法性过滤；真实成员 ID 仍须在群里且排除自己
     const cleanMentions = [...new Set(mentions)]
       .filter((id) => id === MENTION_ALL || (id !== this.deps.selfId && meta.members.includes(id)))
       .slice(0, GROUP_MAX_MEMBERS)
 
+    const recipients = meta.members.filter((id) => id !== this.deps.selfId)
     const convId = this.deps.convRepo.ensureGroup(groupId)
     const env = makeEnvelope<MsgPayload>(MSG_TYPES.msg, this.deps.selfId, {
       kind: 'group-text',
@@ -249,7 +253,7 @@ export class GroupsService extends EventEmitter {
       ...(cleanMentions.length > 0 ? { mentions: cleanMentions } : {}),
       replyTo: replyTo ? replyTo : ''
     })
-    // 群消息不做按成员回执（v0.3 简化）：本端入库即 sent，离线成员由补发队列保送达
+    // 模型中的 sent 表示本机已收录，界面按逐成员回执显示实际送达。
     this.deps.msgRepo.insert({
       id: env.id,
       convId,
@@ -259,15 +263,17 @@ export class GroupsService extends EventEmitter {
       content: trimmed,
       ts: env.ts,
       status: 'sent',
-      replyTo: replyTo
+      replyTo,
+      groupRecipients: recipients
     })
     this.deps.convRepo.bump(convId, env.ts)
     this.emitConvs()
 
-    for (const member of meta.members) {
-      if (member !== this.deps.selfId) {
-        void this.deps.messenger.sendUserMessage(member, env)
-      }
+    for (const member of recipients) {
+      void Promise.resolve(this.deps.messenger.sendUserMessage(member, env)).then(
+        (status) => { if (status) this.deps.updateDelivery?.(env.id, member, status) },
+        () => this.deps.updateDelivery?.(env.id, member, 'failed')
+      )
     }
     const row = this.deps.msgRepo.get(env.id)
     return row ? msgRowToView(row) : null
@@ -279,7 +285,7 @@ export class GroupsService extends EventEmitter {
     const recipients = meta.members.filter(
       (member) => member !== this.deps.selfId && this.deps.isOnline?.(member)
     )
-    if (recipients.length === 0) return null
+    if (recipients.length === 0 || recipients.some((id) => this.deps.canSendContent?.(id) === false)) return null
 
     const convId = this.deps.convRepo.ensureGroup(groupId)
     const ref = makePkRef(game)
@@ -312,6 +318,17 @@ export class GroupsService extends EventEmitter {
   }
 
   // ---------- 入站 ----------
+
+  authorizeAuthenticatedText(env: Envelope<MsgPayload>): 'allowed' | 'group-state-pending' | 'not-member' | 'rejected' {
+    const payload = env.payload
+    if (payload.kind !== 'group-text' || !payload.groupId) return 'rejected'
+    const meta = this.deps.groupRepo.get(payload.groupId)
+    if (!meta || (payload.groupRev ?? 0) > meta.rev) {
+      this.syncGroupMetaIfNeeded(payload, env.from)
+      return 'group-state-pending'
+    }
+    return meta.members.includes(this.deps.selfId) && meta.members.includes(env.from) ? 'allowed' : 'not-member'
+  }
 
   private onIncomingMsg(env: Envelope): void {
     const payload = env.payload as MsgPayload

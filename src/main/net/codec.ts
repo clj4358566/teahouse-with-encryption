@@ -28,6 +28,8 @@ import {
   type AvatarPayload,
   type Envelope,
   type FileCtlOffer,
+  isUpdateManifest,
+  LEGACY_PROFILE_VERSION_LIMIT,
   type FileCtlPayload,
   type GroupPayload,
   type MsgPayload,
@@ -60,7 +62,7 @@ export function encode(env: Envelope): Buffer {
 }
 
 export type DecodeResult =
-  | { ok: true; env: Envelope; known: boolean }
+  | { ok: true; env: Envelope; known: boolean; encrypted?: true }
   | { ok: false; reason: string }
 
 const KNOWN_TYPES = new Set<string>(Object.values(MSG_TYPES))
@@ -108,6 +110,9 @@ export function validateProfile(p: unknown): p is Profile {
   if (p.platform !== 'win' && p.platform !== 'mac' && p.platform !== 'linux') return false
   if (!isInt(p.tcpPort) || p.tcpPort < 1 || p.tcpPort > 65535) return false
   if (!isStrAllowEmpty(p.ver, LIMITS.ver)) return false
+  if (p.releaseVer !== undefined &&
+    (p.ver.length > LEGACY_PROFILE_VERSION_LIMIT || !isStr(p.releaseVer, LIMITS.ver) ||
+      !/^[0-9][0-9A-Za-z.+-]*$/.test(p.releaseVer))) return false
   if (!Array.isArray(p.caps) || p.caps.length > LIMITS.caps) return false
   if (!p.caps.every((c) => typeof c === 'string' && c.length <= LIMITS.capItem)) return false
   if (p.encPub !== undefined && !isEncPub(p.encPub)) return false
@@ -322,9 +327,11 @@ function validatePayload(type: string, payload: unknown, textLimit = TEXT_UDP_LI
         return false
       }
       if (o.purpose !== undefined && o.expiresAt !== undefined) return false
+      if (o.updateManifest !== undefined &&
+        (o.purpose !== 'update' || !isUpdateManifest(o.updateManifest))) return false
       if (
         o.purpose === 'update' &&
-        (o.groupId !== undefined ||
+        (o.groupId !== undefined || o.msgId !== undefined || o.seq !== 1 || o.total !== 1 ||
           o.fileCount !== 1 ||
           o.totalSize! <= 0 ||
           o.totalSize! > UPDATE_PACKAGE_MAX_BYTES)
@@ -549,7 +556,7 @@ export function decodeEnvelopeObject(raw: unknown, textLimit = TEXT_UDP_LIMIT, d
     ts: raw.ts,
     payload
   }
-  return { ok: true, env, known }
+  return { ok: true, env, known, ...(raw.enc === undefined ? {} : { encrypted: true as const }) }
 }
 
 export function decodeTcpEnvelopeObject(raw: unknown, decryptor?: EncDecryptor): DecodeResult {

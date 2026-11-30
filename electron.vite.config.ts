@@ -1,11 +1,18 @@
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import vue from '@vitejs/plugin-vue'
+import { parseUpdatePublicKey } from './src/main/util/update-public-key'
+
+const updatePublicKey = process.env.PANTRY_UPDATE_PUBLIC_KEY?.trim() ?? ''
+if (updatePublicKey && !parseUpdatePublicKey(updatePublicKey)) {
+  throw new Error('PANTRY_UPDATE_PUBLIC_KEY must be an Ed25519 SPKI public key in base64')
+}
 
 // 红线（README）：渲染层基线 Chrome 108，主进程/preload 基线 Node 16.17 —— Electron 22 焊死。
 // 构建目标写死在这里，越线语法在编译期直接失败。
 // externalizeDepsPlugin：依赖（尤其 native 的 better-sqlite3）不打进 bundle，运行时从 node_modules 加载。
 export default defineConfig({
   main: {
+    define: { __PANTRY_UPDATE_PUBLIC_KEY__: JSON.stringify(updatePublicKey) },
     plugins: [externalizeDepsPlugin()],
     build: { target: 'node16' }
   },

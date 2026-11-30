@@ -28,7 +28,7 @@ import { verifyGlobalSearch } from './search-selftest'
 import { verifyGroupReinvite } from './group-reinvite-selftest'
 import { verifyImageNavigationQueries } from './image-navigation-selftest'
 import type { PeerRecord } from '../net/peer-registry'
-import { LIMITS } from '../../shared/protocol'
+import { CAPS, LIMITS } from '../../shared/protocol'
 import { readZip, writeStoreZip } from '../util/zip-store'
 
 function makePeer(name: string, rev = 1): PeerRecord {
@@ -128,7 +128,7 @@ try {
   screenDb.close()
 
   // 1. 迁移就位
-  assert.equal(db.pragma('user_version', { simple: true }), 16, '迁移版本应为 16')
+  assert.equal(db.pragma('user_version', { simple: true }), 18, '迁移版本应为 18')
   assert.equal(db.pragma('journal_mode', { simple: true }), 'wal', '应为 WAL 模式')
   const messageIndexes = new Set(
     (
@@ -170,7 +170,7 @@ try {
     ''
   )
   applyMigrations(legacyDb)
-  assert.equal(legacyDb.pragma('user_version', { simple: true }), 16, 'v10 数据库应迁移至 v16')
+  assert.equal(legacyDb.pragma('user_version', { simple: true }), 18, 'v10 数据库应迁移至 v18')
   const migratedGroup = new GroupRepo(legacyDb).get('g-v10')
   assert.equal(migratedGroup?.ownerId, 'node-creator', '旧群优先以仍在群内的创建者作为群主')
   assert.deepEqual(migratedGroup?.adminIds, [], '旧群管理员默认应为空')
@@ -180,7 +180,7 @@ try {
   for (let index = 0; index < 11; index += 1) legacyV11.exec(MIGRATIONS[index])
   legacyV11.pragma('user_version = 11')
   applyMigrations(legacyV11)
-  assert.equal(legacyV11.pragma('user_version', { simple: true }), 16, 'v11 数据库应迁移至 v16')
+  assert.equal(legacyV11.pragma('user_version', { simple: true }), 18, 'v11 数据库应迁移至 v18')
   const peerColumns = legacyV11.pragma('table_info(peers)') as Array<{ name: string }>
   const groupColumns = legacyV11.pragma('table_info(groups)') as Array<{ name: string }>
   assert.equal(peerColumns.some((column) => column.name === 'avatar_hash'), true)
@@ -196,7 +196,7 @@ try {
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run('legacy-transfer', 'legacy-message', 'node-bob', 'out', '{}', 'offering', 0, 10, 1)
   applyMigrations(legacyV12)
-  assert.equal(legacyV12.pragma('user_version', { simple: true }), 16, 'v12 数据库应迁移至 v16')
+  assert.equal(legacyV12.pragma('user_version', { simple: true }), 18, 'v12 数据库应迁移至 v18')
   const legacyTransfer = legacyV12
     .prepare('SELECT expires_at FROM transfers WHERE transfer_id = ?')
     .get('legacy-transfer') as { expires_at: number }
@@ -213,10 +213,54 @@ try {
   for (let index = 0; index < 13; index += 1) legacyV13.exec(MIGRATIONS[index])
   legacyV13.pragma('user_version = 13')
   applyMigrations(legacyV13)
-  assert.equal(legacyV13.pragma('user_version', { simple: true }), 16, 'v13 数据库应迁移至 v16')
+  assert.equal(legacyV13.pragma('user_version', { simple: true }), 18, 'v13 数据库应迁移至 v18')
   const v14Grants = new ShareGrantsRepo(legacyV13)
   assert.equal(v14Grants.list().length, 0, '升级到 v14 不得凭空产生例外')
   legacyV13.close()
+
+  // v16 → v17：旧联系人保留，公钥默认为空，之后可正常持久化。
+  const legacyV16Path = join(dir, 'legacy-v16.db')
+  const legacyV16 = new Database(legacyV16Path)
+  for (let index = 0; index < 16; index += 1) legacyV16.exec(MIGRATIONS[index])
+  legacyV16.pragma('user_version = 16')
+  const legacyPeer = makePeer('legacy', 2)
+  legacyV16.prepare('INSERT INTO peers (node_id, nick, first_seen, last_seen) VALUES (?, ?, ?, ?)')
+    .run(legacyPeer.profile.nodeId, legacyPeer.profile.nick, 1, 1)
+  legacyV16.close()
+
+  const migratedV16 = openDatabase(legacyV16Path)
+  assert.equal(migratedV16.pragma('user_version', { simple: true }), 18, 'v16 数据库应迁移至 v18')
+  assert.deepEqual(
+    migratedV16.prepare('SELECT nick, enc_pub FROM peers WHERE node_id = ?').get(legacyPeer.profile.nodeId),
+    { nick: legacyPeer.profile.nick, enc_pub: '' },
+    '旧联系人应保留，enc_pub 应默认为空字符串'
+  )
+  const migratedPeers = new PeersRepo(migratedV16)
+  assert.equal(migratedPeers.loadAll()[0].profile.encPub, undefined, '空公钥应按未声明处理')
+  const encPub = Buffer.alloc(32, 1).toString('base64')
+  legacyPeer.profile.caps.push(CAPS.e2e)
+  legacyPeer.profile.encPub = encPub
+  migratedPeers.upsertMany([legacyPeer])
+  migratedV16.close()
+
+  const reopenedV17 = openDatabase(legacyV16Path)
+  assert.equal(new PeersRepo(reopenedV17).loadAll()[0].profile.encPub, encPub, '加密公钥应在重开数据库后保留')
+  reopenedV17.close()
+
+  const deliveryRepo = new MsgRepo(db)
+  deliveryRepo.insert({ id: 'group-delivery', convId: 'group:test', senderId: 'self', isMine: true,
+    kind: 'text', content: '逐成员回执', ts: Date.now(), status: 'sent', groupRecipients: ['delivered', 'queued', 'interrupted'] })
+  assert.deepEqual(deliveryRepo.updateGroupDelivery('group-delivery', 'delivered', 'stored')?.groupDelivery,
+    { total: 3, sent: 1, queued: 0, failed: 0 })
+  const deliveryQueue = new QueueRepo(db)
+  deliveryQueue.enqueue('group-delivery', 'queued', '{}', Date.now())
+  deliveryRepo.recoverGroupDelivery()
+  assert.deepEqual(msgRowToView(deliveryRepo.get('group-delivery')!).groupDelivery,
+    { total: 3, sent: 1, queued: 1, failed: 1 })
+  assert.deepEqual(deliveryRepo.updateGroupDelivery('group-delivery', 'queued', 'sent')?.groupDelivery,
+    { total: 3, sent: 1, received: 1, queued: 0, failed: 1 })
+  deliveryQueue.remove('group-delivery', 'queued')
+  deliveryRepo.deleteByConv('group:test')
 
   // 2. 联系人 upsert / 载入往返
   const repo = new PeersRepo(db)
@@ -234,6 +278,8 @@ try {
   db.prepare('UPDATE peers SET remark = ? WHERE node_id = ?').run('备注-爱丽丝', 'node-alice')
   const updated = makePeer('alice', 2)
   updated.profile.nick = 'alice-改名'
+  updated.profile.ver = '0.65.1'
+  updated.profile.releaseVer = '0.65.1-encryption'
   const avatarBytes = avatarWebp()
   const avatarHash = createHash('sha256').update(avatarBytes).digest('hex')
   updated.profile.avatarHash = avatarHash
@@ -242,6 +288,7 @@ try {
   const alice = loaded.find((p) => p.profile.nodeId === 'node-alice')
   assert.equal(alice?.profile.nick, 'alice-改名')
   assert.equal(alice?.profile.profileRev, 2)
+  assert.equal(alice?.profile.ver, '0.65.1-encryption', '重启后应保留完整发布版本')
   assert.equal(alice?.profile.avatarHash, avatarHash, '联系人头像哈希应往返')
   const rowAfter = db
     .prepare('SELECT first_seen, remark FROM peers WHERE node_id = ?')

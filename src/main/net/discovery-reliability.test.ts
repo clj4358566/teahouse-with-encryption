@@ -1,11 +1,12 @@
 import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { DISCOVERY_PROBE_CAP, MSG_TYPES, TIMINGS, type Envelope, type Profile } from '../../shared/protocol'
+import { DISCOVERY_PROBE_CAP, MSG_TYPES, TIMINGS, profileReleaseVersion, type Envelope, type Profile, type ProfilePayload } from '../../shared/protocol'
 import { Discovery } from './discovery'
 import { PeerRegistry } from './peer-registry'
 import { UdpChannel } from './udp'
-import { encode, makeEnvelope } from './codec'
+import { decode, encode, makeEnvelope } from './codec'
+import { TransferServer } from './transfer'
 
 const source = { address: '127.0.0.1', port: 17878, family: 'IPv4', size: 0 }
 function profile(nodeId: string, caps = [DISCOVERY_PROBE_CAP]): Profile {
@@ -13,10 +14,10 @@ function profile(nodeId: string, caps = [DISCOVERY_PROBE_CAP]): Profile {
     host: '测试', platform: 'linux', tcpPort: 17879, ver: '0.60.2', caps }
 }
 const discoveries: Discovery[] = []
-function stack() {
+function stack(local = profile('alice')) {
   const udp = Object.assign(new EventEmitter(), { send: vi.fn(), broadcast: vi.fn() })
-  const registry = new PeerRegistry('alice')
-  const discovery = new Discovery({ udp: udp as unknown as UdpChannel, registry, profile: profile('alice') })
+  const registry = new PeerRegistry(local.nodeId)
+  const discovery = new Discovery({ udp: udp as unknown as UdpChannel, registry, profile: local })
   discoveries.push(discovery)
   return { udp, registry, discovery }
 }
@@ -27,6 +28,90 @@ afterEach(() => {
 })
 
 describe('发现与扫描可靠性', () => {
+  it.each([true, false])('UDP 无应答且 TCP 握手可用=%s 时，只有有效资料能让双方在线', async (supported) => {
+    const remote = profile('bob')
+    const receiver = stack(remote)
+    Object.assign(receiver.udp, { port: 27878 })
+    const receiveDiscovery = vi.fn((frame, host) => supported ? receiver.discovery.acceptTcpDiscovery(frame, host) : null)
+    const server = new TransferServer(0, {
+      resolve: () => null,
+      requireEncryption: () => true,
+      receiveDiscovery
+    }, '127.0.0.1')
+    await server.start()
+    remote.tcpPort = server.port
+    const udp = Object.assign(new EventEmitter(), { send: vi.fn(), broadcast: vi.fn(), port: 17878 })
+    const registry = new PeerRegistry('alice')
+    registry.touch('bob', '127.0.0.1', 27878, { ...profile('bob'), tcpPort: server.port })
+    registry.markOffline('bob')
+    const discovery = new Discovery({ udp: udp as unknown as UdpChannel, registry, profile: profile('alice'),
+      getManualPeers: () => [{ host: '127.0.0.1', port: 27878 }], timings: { legacyProbeTimeout: 20 } })
+    try {
+      discovery.probeManual('127.0.0.1', 27878)
+      expect(udp.send).toHaveBeenCalledWith(expect.objectContaining({ type: 'entry' }), '127.0.0.1', 27878)
+      await vi.waitFor(() => expect(receiveDiscovery).toHaveBeenCalledTimes(1))
+      if (supported) {
+        await vi.waitFor(() => expect(registry.get('bob')?.online).toBe(true))
+        expect(receiver.registry.get('alice')?.online).toBe(true)
+      } else {
+        expect(receiver.registry.get('alice')).toBeUndefined()
+        expect(registry.get('bob')?.online).toBe(false)
+      }
+    } finally {
+      discovery.stop()
+      await server.stop()
+    }
+  })
+  it('完整版本超过 16 字符时，旧版仍能读上线、应答和资料广播', () => {
+    vi.useFakeTimers()
+    const fullVersion = '0.65.1-encryption'
+    const modern = stack({ ...profile('alice'), ver: fullVersion })
+    const legacy = stack({ ...profile('bob', []), ver: '0.65-encryption' })
+    const transfer = (env: Envelope, target: ReturnType<typeof stack>, address: string, legacyLimit = false) => {
+      const decoded = decode(encode(env))
+      expect(decoded.ok).toBe(true)
+      if (!decoded.ok) return
+      const advertised = (decoded.env.payload as ProfilePayload).profile
+      if (legacyLimit && advertised.ver.length > 16) return
+      target.udp.emit('envelope', decoded.env, decoded.known, { ...source, address })
+    }
+    modern.discovery.probe('127.0.0.2', source.port)
+    transfer(modern.udp.send.mock.calls[0][0], legacy, '127.0.0.1', true)
+    expect(legacy.registry.get('alice')?.online).toBe(true)
+    expect(legacy.registry.get('alice')?.profile.ver).toBe('0.65.1')
+    vi.advanceTimersByTime(TIMINGS.entryReplyJitterMax + 1)
+    const alive = legacy.udp.send.mock.calls.find(([env]) => env.type === MSG_TYPES.alive)![0]
+    transfer(alive, modern, '127.0.0.2')
+    expect(modern.registry.get('bob')?.online).toBe(true)
+
+    modern.discovery.announceProfile()
+    const announcement = modern.udp.broadcast.mock.calls.slice(-1)[0][0] as Envelope<ProfilePayload>
+    expect(announcement.payload.profile.ver).toBe('0.65.1')
+    expect(profileReleaseVersion(announcement.payload.profile)).toBe(fullVersion)
+    legacy.discovery.probe('127.0.0.1', source.port)
+    transfer(legacy.udp.send.mock.calls.slice(-1)[0][0], modern, '127.0.0.2')
+    vi.advanceTimersByTime(TIMINGS.entryReplyJitterMax + 1)
+    const modernAlive = modern.udp.send.mock.calls.find(([env]) => env.type === MSG_TYPES.alive)![0] as Envelope<ProfilePayload>
+    expect(modernAlive.payload.profile.ver).toBe('0.65.1')
+    expect(profileReleaseVersion(modernAlive.payload.profile)).toBe(fullVersion)
+  })
+  it('换网后广播并错峰定向探活，沿用原地址确认和离线时间', () => {
+    vi.useFakeTimers()
+    const { udp, registry, discovery } = stack()
+    registry.touch('bob', '127.0.0.2', source.port, profile('bob'))
+    registry.touch('carol', '127.0.0.3', source.port, profile('carol'))
+    discovery.refreshAfterNetworkChange()
+    expect(udp.broadcast.mock.calls[0][0].type).toBe(MSG_TYPES.entry)
+    vi.advanceTimersByTime(1)
+    expect(udp.send.mock.calls.filter(([env]) => env.type === MSG_TYPES.entry).map((call) => call[1])).toEqual(['127.0.0.2'])
+    vi.advanceTimersByTime(49)
+    expect(udp.send.mock.calls.filter(([env]) => env.type === MSG_TYPES.entry).map((call) => call[1])).toEqual(['127.0.0.2', '127.0.0.3'])
+    expect(registry.get('bob')?.online).toBe(true)
+    vi.advanceTimersByTime(TIMINGS.probeTimeout - 50)
+    expect(registry.get('bob')?.online).toBe(false)
+    expect(registry.get('carol')?.online).toBe(true)
+  })
+
   it('重复陌生心跳只发一次握手，超时后可重试', () => {
     vi.useFakeTimers()
     const { udp, registry } = stack()
